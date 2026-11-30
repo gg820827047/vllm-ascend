@@ -53,6 +53,8 @@ def summarize(paths, expected_ep=None, since_ns=None, layer=None):
                 event, stage = record.get("event"), record.get("stage")
                 if stage == "execute_model" and event == "enter":
                     count = "runner_entries"
+                elif stage == "draft_propose" and event == "enter":
+                    count = "draft_propose_entries"
                 elif stage == "moe_layer" and event == "enter":
                     count = "moe_layer_entries"
                 elif stage == "mega_apply" and event == "enter":
@@ -70,6 +72,8 @@ def summarize(paths, expected_ep=None, since_ns=None, layer=None):
                     row["models"].add("draft" if record["is_draft"] else "target")
                 if record.get("layer") is not None:
                     row["last_layer"] = record["layer"]
+                    row["last_layer_exec"] = record.get("local_exec")
+                    row["last_layer_forward"] = record.get("local_forward")
                 row["last_event"] = {
                     k: record.get(k)
                     for k in (
@@ -79,6 +83,8 @@ def summarize(paths, expected_ep=None, since_ns=None, layer=None):
                         "local_exec",
                         "local_forward",
                         "local_call",
+                        "local_dummy",
+                        "error_type",
                     )
                 }
                 # Compact records identify the worker; the header owns config.
@@ -90,6 +96,7 @@ def summarize(paths, expected_ep=None, since_ns=None, layer=None):
         identity = identities.get(key, {})
         row["modes"] = sorted(row["modes"])
         row["models"] = sorted(row["models"]) or ["unknown"]
+        row["dummy_tail_covered"] = identity.get("schema", 0) >= 3
         row["topology"] = {
             "dp": identity.get("configured_dp_size"),
             "tp": identity.get("configured_tp_size"),
@@ -139,7 +146,7 @@ def main():
     print("Topology:", json.dumps(result["topologies"]))
     print("Missing EP ranks in supplied logs/selected window:", result["missing_ep_ranks"])
     print("Malformed trace lines:", result["malformed_lines"])
-    print("EP  DP TP modes       model          MoE Apply Kernel HostRet last-layer / last-event")
+    print("EP  DP TP modes       model          MoE Apply Kernel HostRet Draft last-layer@exec / last-event@exec")
     for row in result["workers"]:
         c = row["counts"]
         layer = (row["last_layer"] or "-").replace("language_model.model.", "")
@@ -148,12 +155,17 @@ def main():
             c.get(k, 0)
             for k in ("moe_layer_entries", "mega_apply_entries", "mega_kernel_enter", "mega_kernel_host_return")
         ]
+        draft_count = c.get("draft_propose_entries", 0) if row["dummy_tail_covered"] else "?"
         print(
             f"{row.get('ep_rank')!s:>2} {row.get('dp_rank')!s:>3} {row.get('tp_rank')!s:>2} "
             f"{','.join(row['modes']):11} {','.join(row['models']):13} "
-            f"{' '.join(f'{n:>4}' for n in counts)} {layer} / {last['stage']}:{last['event']} "
+            f"{' '.join(f'{n:>4}' for n in counts)} {str(draft_count):>5} "
+            f"{layer}@{row.get('last_layer_exec')} / {last['stage']}:{last['event']}@{last['local_exec']} "
+            f"{last.get('error_type') or ''} "
             f"{row['host']} pid={row['pid']}{' [CAPPED]' if row['log_capped'] else ''}"
         )
+    if any(not row["dummy_tail_covered"] and "dummy" in row["modes"] for row in result["workers"]):
+        print("WARNING: older probes did not cover the dummy-run draft tail. Draft '?' is unknown, not zero.")
     print(result["limit"])
 
 

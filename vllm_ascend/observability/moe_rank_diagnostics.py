@@ -58,6 +58,7 @@ class RankTrace:
         self.max_events = max_events
         self.counts = {"runtime": 0, "profile": 0}
         self.exec_seq = 0
+        self.dummy_seq = 0
         self.forward_seq = 0
         self.call_seq = 0
         self.last_execution = None
@@ -74,7 +75,7 @@ class RankTrace:
             event, fields = "limit_reached", {"budget": budget, "limit": limit}
         if not self.identity_emitted:
             self.identity_emitted = True
-            self._write({**self.identity, "schema": 2, "event": "worker_identity"})
+            self._write({**self.identity, "schema": 3, "event": "worker_identity"})
         identity = {key: self.identity.get(key) for key in ("host", "pid", "dp_rank", "device")}
         identity.update(
             ep_rank=self.identity.get("ep", {}).get("rank"),
@@ -184,14 +185,18 @@ def trace_runner(stage):
             trace = _runner_trace(self)
             if trace is None:
                 return function(self, *args, **kwargs)
-            if stage == "execute_model":
+            if stage in {"execute_model", "dummy_run"}:
                 bound = signature.bind(self, *args, **kwargs)
                 bound.apply_defaults()
                 arguments = bound.arguments
+            current = _CURRENT.get()
+            parent = current[1] if current is not None and current[0] is trace else {}
+            if stage == "execute_model":
                 plan = arguments["scheduler_output"]
                 trace.exec_seq += 1
                 scope = {
                     "local_exec": trace.exec_seq,
+                    **({"local_dummy": parent["local_dummy"]} if "local_dummy" in parent else {}),
                     "dummy_run": bool(arguments.get("dummy_run", False)),
                     "is_profile": bool(arguments.get("is_profile", False)),
                     "scheduled_tokens": plan.total_num_scheduled_tokens,
@@ -200,8 +205,22 @@ def trace_runner(stage):
                 }
                 # Sampling may launch draft forwards after execute_model returns.
                 # Nested dummy executions must not replace their outer identity.
-                if _CURRENT.get() is None:
+                if current is None:
                     trace.last_execution = scope
+                elif parent.get("local_dummy") is not None:
+                    # The dummy tail runs after this inner execute returns.
+                    # Update diagnostic metadata only, not runner/model state.
+                    parent.update(scope)
+            elif stage == "dummy_run":
+                trace.dummy_seq += 1
+                scope = {
+                    "local_exec": None,
+                    "local_dummy": trace.dummy_seq,
+                    "dummy_run": True,
+                    "is_profile": bool(arguments.get("is_profile", False)),
+                    "dummy_requested_tokens": arguments["num_tokens"],
+                    "uniform_decode": bool(arguments.get("uniform_decode", False)),
+                }
             else:
                 scope = dict(trace.last_execution or {"local_exec": None})
             with _scope(trace, scope, stage):
@@ -256,6 +275,16 @@ def trace_moe_stage(stage):
             layer = getattr(payload, "layer", None) if payload is not None else self
             scope = {**parent, "layer": getattr(layer, "layer_name", getattr(layer, "prefix", None))}
             fields = {"implementation": type(self).__name__}
+            if stage == "draft_propose":
+                scope["is_draft"] = True
+                batch = arguments["input_batch"]
+                fields.update(
+                    propose_dummy=bool(arguments.get("dummy_run", False)),
+                    num_reqs=batch.num_reqs,
+                    num_target_tokens=batch.num_tokens,
+                    num_query_per_req=getattr(self, "num_query_per_req", None),
+                    has_dp_sync_state=arguments.get("dp_sync_state") is not None,
+                )
             if payload is not None:
                 fields.update(
                     hidden=tensor_spec(payload.hidden_states),

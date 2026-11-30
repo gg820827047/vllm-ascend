@@ -23,8 +23,8 @@ export PYTHONUNBUFFERED=1
 ```
 
 Use `--enforce-eager`, as in the reported incident. Per-layer host breadcrumbs
-cannot represent device graph replays. This flag wraps MRV2 execution and
-sampling only; when disabled at import time the decorated methods remain their
+cannot represent device graph replays. This flag wraps MRV2 execution, sampling,
+dummy runs and DSpark proposal; when disabled at import time the decorated methods remain their
 original callables. Disable it and restart for performance measurements.
 
 Run one controlled request and retain both complete P logs, from startup through
@@ -34,7 +34,7 @@ the first error. Do not only retain rank 0 or the last runtime kernel dump.
 grep -F '[MoERankTrace]' prefill.log > prefill.moe-ranks.log
 ```
 
-The current schema emits `worker_identity` once per runner, containing the full
+The current schema (3) emits `worker_identity` once per runner, containing the full
 configuration and group membership. Following records carry only short worker
 identity and event fields. The collector below also accepts the older verbose
 schema, so existing logs can be analyzed without restarting a service.
@@ -55,7 +55,11 @@ python tools/diagnostics/summarize_moe_rank_trace.py p0.log p1.log --json > rank
 
 The short table lists one row per host/PID, with EP/DP/TP ranks, dummy/real and
 target/draft labels, MoE-layer and Mega-apply entries, kernel submissions and
-host returns, last layer and last host event. Counts span the selected logs/time
+host returns, draft proposal entries, last layer and last host event. Layer and
+latest-event execution IDs are shown separately: `layers.39@2 /
+execute_model:enter@3` means the layer belongs to execution 2, while the latest
+event belongs to execution 3. It does not locate a hang at layer 39.
+Counts span the selected logs/time
 window, not a verified common collective round. Missing members from one P log
 are expected when the other P log is not supplied. A limit marker, malformed
 JSON, process restart, or partial log limits coverage. Do not concatenate copied
@@ -71,6 +75,16 @@ the new hook records that production path and preserves its returned extras.
 Old records without `is_draft` stay labeled `unknown`; the collector does not
 infer target/draft from a layer name.
 
+Probes before schema 3 also missed the idle-rank draft tail: core `_dummy_run()`
+calls `execute_model(..., dummy_run=True)` and then calls the speculator's
+`propose()` **after that inner execute call has returned**. Schema 3 wraps the
+outer `_dummy_run()` too, so both the target and subsequent dummy draft are
+observed. It adds an explicit `draft_propose` boundary on real and dummy paths.
+For older recordings the `Draft` count displays `?`, meaning unknown, not zero.
+Updating the collector can improve an old recording's presentation but cannot
+recover missing events; updating both P services and restarting is needed for
+the new coverage.
+
 Logs contain rank topology, shapes, dtypes, strides, scalar configuration and
 an allowlisted network/feature environment snapshot. Prompt text, request IDs,
 token IDs, routing tensor contents and device tensor values are not read.
@@ -85,9 +99,11 @@ Logging and CPU metadata formatting can perturb host timing.
 | `dp`, `ep`, `tp`, `pp` | Runtime group rank, size and global member list. `world_group_rank` is within the model world and is not necessarily an across-DP global rank. |
 | `configured_dp_size`, `configured_tp_size`, `token_budget`, `kv_role` | Parsed configuration, independent of runtime group membership. |
 | `transport_env` | Read-only IP/NIC/port/resource snapshot. Exported experimental flags are not proof that this source version consumes them. |
-| `local_exec`, `local_forward`, `local_call` | Local ordering aids, not common step IDs across ranks or machines. |
+| `local_exec`, `local_dummy`, `local_forward`, `local_call` | Local ordering aids, not common step IDs across ranks or machines. `local_dummy` connects the outer dummy run, nested target execute and later draft. |
 | `stage=execute_model`, `event=enter` | Runner entry, with scheduled token/request counts and `dummy_run` / `is_profile`. Dummy work has no real request even when padded device inputs have rows. |
 | `stage=sample_tokens` | Sampling boundary; also covers draft work launched after the main execute call returns. |
+| `stage=dummy_run` | Outer idle/capture execution, including the draft proposal after the nested target execute returns. `dummy_requested_tokens` describes its requested synthetic shape. |
+| `stage=draft_propose` | DSpark proposal entry/return/exception, with `propose_dummy`, request/target-token counts and whether a DP synchronization state was supplied. Entry is not proof that a draft device kernel ran. |
 | `event=forward_selection` | Selected `comm_method`, `use_mega_moe`, main/draft flag, local/actual/padded tokens and existing DP token vector. A non-CPU vector is described, never copied to CPU. |
 | `stage=moe_layer`, `event=enter` | Layer entry before shared/routed work; includes input tensor metadata. |
 | `stage=routed_experts`, `event=enter` | Actual routed pipeline implementation, including non-Mega fallbacks, after input preparation. |
@@ -156,3 +172,29 @@ new real request. Different layers printed near the same wall time can reflect
 asynchronous host submission and are not proof of mismatched collective order.
 The observed six input rows becoming 17 routed rows must be checked against that
 forward's DP maximum, padding, and TP splitting; it is not alone an overflow.
+
+The subsequent two-log summary contains every EP rank. All 32 workers recorded
+40 Mega-apply entries, 40 kernel-call entries and 40 host returns in the supplied
+window. DP0's two workers additionally recorded three MTP MoE-layer entries;
+the idle workers recorded 40 MoE-layer entries. This rules out a complete absence
+of main MoE host submissions on those idle workers in this window. It does not
+prove matching collective rounds or completion of the 40 NPU tasks.
+
+Those recordings predate schema 3 (and have `model=unknown`). The 43-versus-40
+MoE-layer difference therefore cannot prove that idle workers skipped the draft:
+their post-execute draft tail was outside the original probe. Likewise, an
+`execute_model:exception` next to `layers.39` is not necessarily an exception in
+that layer; it can be a later call reporting an earlier asynchronous NPU fault.
+Inspect the first Python traceback and CANN/HCCL error from this specific run,
+alongside the execution/forward IDs, before locating the failing operation.
+
+Changing DP32 x TP1 to DP16 x TP2 while retaining cross-host EP32 did not remove
+the reported failure. TP1 alone is therefore insufficient to explain it. EP32
+across hosts, the fused backend and DSpark remain shared conditions, not proven
+causes. The next controlled experiment is to remove `--speculative-config` on
+**every P rank**, leaving DP16 x TP2 / EP32 and the remaining P settings fixed.
+Use a compatible target-only D/test setup if required; do not mix incompatible
+PD speculation settings. If the failure persists without DSpark, investigate
+the target path and separately test the fused backend. If it disappears,
+compare real/dummy draft selection and synchronization using schema 3 before
+claiming a draft implementation defect.

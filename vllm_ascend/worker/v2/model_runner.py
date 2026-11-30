@@ -1295,6 +1295,7 @@ class NPUModelRunner(GPUModelRunner):
             self.speculator = previous_speculator
             self.max_num_reqs = previous_max_num_reqs
 
+    @trace_runner("dummy_run")
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
         self,

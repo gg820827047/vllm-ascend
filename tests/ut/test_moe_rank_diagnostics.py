@@ -3,6 +3,7 @@
 
 import ast
 import importlib.util
+import io
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import types
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -130,6 +132,92 @@ class TestMoERankDiagnostics(unittest.TestCase):
         self.assertIs(caught.exception, expected)
         self.assertEqual(self.rows[-1]["event"], "exception")
         self.assertIsNone(diagnostics._CURRENT.get())
+
+    def test_dummy_tail_draft_survives_inner_execute_return(self):
+        @diagnostics.trace_runner("execute_model")
+        def execute(self, scheduler_output, dummy_run=False, is_profile=False):
+            diagnostics.trace_forward_selection(is_draft=False)
+            return scheduler_output
+
+        @diagnostics.trace_moe_stage("draft_propose")
+        def propose(self, input_batch, dp_sync_state=None, dummy_run=False):
+            diagnostics.trace_forward_selection(is_draft=True)
+            diagnostics.trace_event("draft_forward_body")
+            return input_batch
+
+        batch = SimpleNamespace(num_reqs=1, num_tokens=6)
+        speculator = SimpleNamespace(num_query_per_req=5)
+
+        @diagnostics.trace_runner("dummy_run")
+        def dummy(self, num_tokens, uniform_decode=False, is_profile=False):
+            execute(self, self.plan, dummy_run=True, is_profile=is_profile)
+            # Production _dummy_run calls propose AFTER execute_model returns.
+            return propose(speculator, batch, dp_sync_state=object(), dummy_run=True)
+
+        # An earlier real execution must stay associated with later sampling.
+        execute(self.runner, self.plan(8))
+        real_scope = dict(self.trace.last_execution)
+        self.runner.plan = self.plan(6)
+        self.assertIs(dummy(self.runner, 6, uniform_decode=True), batch)
+        tail = next(r for r in self.rows if r["event"] == "draft_forward_body")
+        self.assertTrue(tail["dummy_run"])
+        self.assertTrue(tail["is_draft"])
+        self.assertEqual((tail["local_exec"], tail["local_dummy"]), (2, 1))
+        self.assertEqual(tail["scheduled_tokens"], 6)
+        proposal = next(r for r in self.rows if r.get("stage") == "draft_propose" and r["event"] == "enter")
+        self.assertTrue(proposal["propose_dummy"])
+        self.assertTrue(proposal["has_dp_sync_state"])
+        self.assertEqual(proposal["num_target_tokens"], 6)
+        self.assertEqual(self.trace.last_execution, real_scope)
+        self.assertIsNone(diagnostics._CURRENT.get())
+
+    def test_dummy_tail_exception_keeps_original_error(self):
+        expected = RuntimeError("dummy draft failure")
+
+        @diagnostics.trace_runner("execute_model")
+        def execute(self, scheduler_output, dummy_run=False):
+            return None
+
+        @diagnostics.trace_moe_stage("draft_propose")
+        def propose(self, input_batch, dummy_run=False):
+            raise expected
+
+        @diagnostics.trace_runner("dummy_run")
+        def dummy(self, num_tokens, is_profile=False):
+            execute(self, self.plan, dummy_run=True)
+            return propose(SimpleNamespace(), SimpleNamespace(num_reqs=1, num_tokens=6), dummy_run=True)
+
+        self.runner.plan = self.plan(6)
+        with self.assertRaises(RuntimeError) as caught:
+            dummy(self.runner, 6)
+        self.assertIs(caught.exception, expected)
+        errors = [r for r in self.rows if r["event"] == "exception"]
+        self.assertEqual([r["stage"] for r in errors], ["draft_propose", "dummy_run"])
+        self.assertEqual(self.rows[-1]["stage"], "dummy_run")
+        self.assertEqual(self.rows[-1]["error_type"], "RuntimeError")
+        self.assertEqual(self.rows[-1]["local_exec"], 1)
+        self.assertTrue(self.rows[-1]["dummy_run"])
+        self.assertIsNone(diagnostics._CURRENT.get())
+
+    def test_production_dummy_and_propose_entries_have_hooks(self):
+        for path, function_name, decorator, stage in [
+            ("vllm_ascend/worker/v2/model_runner.py", "_dummy_run", "trace_runner", "dummy_run"),
+            ("vllm_ascend/worker/v2/spec_decode/dspark/speculator.py", "propose", "trace_moe_stage", "draft_propose"),
+        ]:
+            tree = ast.parse((ROOT / path).read_text())
+            function = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == function_name)
+            self.assertTrue(
+                any(
+                    isinstance(d, ast.Call)
+                    and isinstance(d.func, ast.Name)
+                    and d.func.id == decorator
+                    and d.args
+                    and isinstance(d.args[0], ast.Constant)
+                    and d.args[0].value == stage
+                    for d in function.decorator_list
+                ),
+                path,
+            )
 
     def test_profile_quota_does_not_exhaust_runtime_and_terminal_marker(self):
         trace = diagnostics.RankTrace({}, self.capture, 2)
@@ -262,6 +350,57 @@ class TestMoERankDiagnostics(unittest.TestCase):
 
 
 class TestMoERankSummary(unittest.TestCase):
+    def test_last_layer_and_latest_execution_are_separate_and_old_draft_is_unknown(self):
+        summary = load_source("moe_rank_summary_cpu", "tools/diagnostics/summarize_moe_rank_trace.py")
+        header = {
+            "host": "p0",
+            "pid": 10,
+            "schema": 2,
+            "event": "worker_identity",
+            "ep": {"rank": 0, "size": 2},
+            "configured_dp_size": 2,
+            "configured_tp_size": 1,
+        }
+        layer = {
+            "host": "p0",
+            "pid": 10,
+            "ep_rank": 0,
+            "dummy_run": True,
+            "event": "host_return",
+            "stage": "moe_layer",
+            "layer": "layers.39",
+            "local_exec": 1,
+            "local_forward": 4,
+        }
+        error = {
+            **layer,
+            "layer": None,
+            "event": "exception",
+            "stage": "execute_model",
+            "local_exec": 2,
+            "error_type": "RuntimeError",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "p.log"
+            path.write_text("".join("[MoERankTrace] " + json.dumps(r) + "\n" for r in [header, layer, error]))
+            row = summary.summarize([path])["workers"][0]
+            self.assertEqual(row["last_layer_exec"], 1)
+            self.assertEqual(row["last_layer_forward"], 4)
+            self.assertEqual(row["last_event"]["local_exec"], 2)
+            self.assertEqual(row["last_event"]["error_type"], "RuntimeError")
+            self.assertFalse(row["dummy_tail_covered"])
+            output = io.StringIO()
+            with patch.object(sys, "argv", ["summary", str(path)]), redirect_stdout(output):
+                summary.main()
+            self.assertIn("layers.39@1 / execute_model:exception@2 RuntimeError", output.getvalue())
+            self.assertIn("Draft '?' is unknown, not zero", output.getvalue())
+            header["schema"] = 3
+            draft = {**layer, "layer": None, "event": "enter", "stage": "draft_propose"}
+            path.write_text("".join("[MoERankTrace] " + json.dumps(r) + "\n" for r in [header, layer, draft]))
+            row = summary.summarize([path])["workers"][0]
+            self.assertTrue(row["dummy_tail_covered"])
+            self.assertEqual(row["counts"]["draft_propose_entries"], 1)
+
     def test_compact_and_old_records_profile_and_malformed(self):
         summary = load_source("moe_rank_summary_cpu", "tools/diagnostics/summarize_moe_rank_trace.py")
         header = {
