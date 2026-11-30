@@ -24,10 +24,16 @@ from vllm.config import get_current_vllm_config
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, get_a5_mega_moe_buffer_tokens_per_rank
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
+from vllm_ascend.observability.moe_rank_diagnostics import (
+    tensor_spec,
+    trace_event,
+    trace_moe_stage,
+)
 from vllm_ascend.ops.fused_moe import moe_utils
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEFusedExpertsInput
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput, build_mlp_compute_input
@@ -136,6 +142,7 @@ class MoECommMethod(ABC):
         hidden_states = self.prepare_finalize.finalize(hidden_states, reduce_results, padded_hidden_states_shape)
         return hidden_states
 
+    @trace_moe_stage("routed_experts")
     def fused_experts(
         self,
         fused_experts_input: MoEFusedExpertsInput,
@@ -401,6 +408,7 @@ class FusedMC2CommImpl(MoECommMethod):
         )
         return True
 
+    @trace_moe_stage("mega_buffer_init")
     def _init_mega_moe_symm_buffer(
         self,
         dispatch_quant_mode: int = 0,
@@ -474,6 +482,21 @@ class FusedMC2CommImpl(MoECommMethod):
             self.token_dispatcher.global_bs,
         )
 
+        trace_event(
+            "mega_buffer_parameters",
+            ep_rank=getattr(self.token_dispatcher, "ep_rank_id", None),
+            ep_size=int(self.token_dispatcher.ep_world_size),
+            global_bs=self.token_dispatcher.global_bs,
+            num_experts=num_experts,
+            num_max_tokens_per_rank=num_max_tokens_per_rank,
+            num_topk=num_topk,
+            hidden=self.moe_config.hidden_dim,
+            intermediate_hidden=2 * self.moe_config.intermediate_size_per_partition,
+            max_recv_token_num=max_recv_token_num,
+            dispatch_quant_mode=dispatch_quant_mode,
+            dispatch_quant_out_dtype=str(dispatch_quant_out_dtype),
+            is_decode_only_node=is_decode_only_node,
+        )
         return self.get_symm_buffer_for_mega_moe(
             group,
             num_experts,
@@ -486,6 +509,7 @@ class FusedMC2CommImpl(MoECommMethod):
             dispatch_quant_out_dtype=dispatch_quant_out_dtype,
         )
 
+    @trace_moe_stage("mega_apply")
     def _apply_cann_mega_moe(
         self,
         fused_experts_input: MoEFusedExpertsInput,
@@ -566,6 +590,18 @@ class FusedMC2CommImpl(MoECommMethod):
             shared_kwargs = build_mega_moe_shared_kwargs(
                 fused_experts_input, self.moe_config.intermediate_size_per_partition, weight_type
             )
+        if envs.VLLM_ASCEND_MOE_RANK_DEBUG:
+            trace_event(
+                "mega_kernel_enter",
+                hidden=tensor_spec(fused_experts_input.hidden_states),
+                active_mask=tensor_spec(x_active_mask),
+                weight1=tensor_spec(weight1),
+                weight2=tensor_spec(weight2),
+                weight_scales1=tensor_spec(weight_scales1),
+                weight_scales2=tensor_spec(weight_scales2),
+                weight_type=str(weight_type),
+                has_fused_shared=bool(shared_kwargs),
+            )
         out, expert_tokens = self.mega_moe(
             fused_experts_input.hidden_states,
             fused_experts_input.topk_ids.to(torch.int32),
@@ -583,6 +619,8 @@ class FusedMC2CommImpl(MoECommMethod):
             **activation_kwargs,
             **shared_kwargs,
         )
+        if envs.VLLM_ASCEND_MOE_RANK_DEBUG:
+            trace_event("mega_kernel_host_return")
         # NOTE: self.expert_token_nums is only used by the
         # mega_moe path (enable_fused_mc2 == 1) as a
         # pre-allocated in/out buffer. The MegaMoe op returns a fresh
@@ -590,6 +628,7 @@ class FusedMC2CommImpl(MoECommMethod):
         # return value, so there is nothing to keep on the instance.
         return out, expert_tokens
 
+    @trace_moe_stage("routed_experts")
     def fused_experts(
         self,
         fused_experts_input: MoEFusedExpertsInput,

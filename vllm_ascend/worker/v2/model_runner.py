@@ -95,6 +95,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     init_sparse_kv_offload_manager,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
+from vllm_ascend.observability.moe_rank_diagnostics import trace_runner
 from vllm_ascend.observability.runtime_guard.hooks import (
     runtime_guard_sample_tokens,
     runtime_guard_step,
@@ -405,6 +406,7 @@ class NPUModelRunner(GPUModelRunner):
         self.execute_model_state = state
 
     @runtime_guard_sample_tokens
+    @trace_runner("sample_tokens")
     def sample_tokens(self, grammar_output):
         if (
             lmhead_tp_enable()
@@ -703,6 +705,7 @@ class NPUModelRunner(GPUModelRunner):
     # wave sync keeps running inside the inference-mode context.
     @torch.inference_mode()
     @runtime_guard_step
+    @trace_runner("execute_model")
     def execute_model(
         self,
         scheduler_output: SchedulerOutput,

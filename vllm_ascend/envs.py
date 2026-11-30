@@ -42,6 +42,30 @@ def _positive_int_env(name: str, default: str) -> int:
     return value
 
 
+def _moe_rank_transport_environment() -> dict[str, str | None]:
+    """Read-only, non-secret transport/feature snapshot for rank diagnosis."""
+    names = (
+        "VLLM_HOST_IP",
+        "HCCL_IF_IP",
+        "GLOO_SOCKET_IFNAME",
+        "HCCL_SOCKET_IFNAME",
+        "TP_SOCKET_IFNAME",
+        "HCCL_IF_BASE_PORT",
+        "HCCL_BUFFSIZE",
+        "HCCL_EXEC_TIMEOUT",
+        "HCCL_CONNECT_TIMEOUT",
+        "HCCL_INTRA_ROCE_ENABLE",
+        "HCCL_OP_EXPANSION_MODE",
+        "ASCEND_LOCAL_COMM_RES",
+        "ASCEND_GLOBAL_RESOURCE_CONFIG",
+        "ACL_OP_INIT_MODE",
+        "VLLM_ASCEND_ENABLE_PRIVATE_CIRCLE_POOL",
+        "VLLM_ASCEND_ENABLE_TAIL_WINDOW_PREFILL",
+        "VLLM_ASCEND_ENABLE_INDEXER_PROLOGUE_QW",
+    )
+    return {name: os.getenv(name) for name in names}
+
+
 env_variables: dict[str, Callable[[], Any]] = {
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
@@ -98,6 +122,14 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_SCHEDULER_ADMISSION_LOG_INTERVAL_MS": lambda: _positive_int_env(
         "VLLM_ASCEND_SCHEDULER_ADMISSION_LOG_INTERVAL_MS", "1000"
     ),
+    # MRV2 host-only execution/MoE breadcrumbs on every rank. Default: 0.
+    # Valid: 0 or 1. No prompt/token contents or device tensor values are logged.
+    # Rank topology and tensor metadata are logged; use only for diagnosis.
+    "VLLM_ASCEND_MOE_RANK_DEBUG": lambda: _strict_binary_env("VLLM_ASCEND_MOE_RANK_DEBUG"),
+    # Runtime log-event budget per runner. Default: 4096; positive integers.
+    # Profiling/warmup marked is_profile uses a separate budget of at most 32.
+    # Not sensitive. A final limit_reached line indicates incomplete coverage.
+    "VLLM_ASCEND_MOE_RANK_DEBUG_MAX_EVENTS": lambda: _positive_int_env("VLLM_ASCEND_MOE_RANK_DEBUG_MAX_EVENTS", "4096"),
     # Override the Unified Buffer (UB) size in KB for Triton kernel tile sizing.
     # 0 (default): auto-detect from device properties, falling back to 192 KB
     # (safe for Ascend 910B/A3). Set to a positive value to override when
