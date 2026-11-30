@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only checks for passive MoE breadcrumbs, including idle/draft scopes."""
 
+import ast
 import importlib.util
 import json
+import math
 import os
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -75,17 +78,17 @@ class TestMoERankDiagnostics(unittest.TestCase):
     def test_active_and_idle_ranks_can_enter_same_selected_backend(self):
         @diagnostics.trace_runner("execute_model")
         def execute(self, scheduler_output, dummy_run=False, is_profile=False):
-            with diagnostics.trace_forward(
+            diagnostics.trace_forward_selection(
                 is_draft=False, comm_method="FUSED_MC2", num_tokens_across_dp=MetadataOnlyTensor("cpu")
-            ):
-                diagnostics.trace_event("mega_kernel_enter")
+            )
+            diagnostics.trace_event("mega_kernel_enter")
             return scheduler_output
 
         active = self.plan(12288)
         self.assertIs(execute(self.runner, active), active)
         empty = self.plan()
         self.assertIs(execute(self.runner, empty, True), empty)
-        forwards = [r for r in self.rows if r.get("stage") == "forward_context" and r["event"] == "enter"]
+        forwards = [r for r in self.rows if r["event"] == "forward_selection"]
         self.assertEqual([r["dummy_run"] for r in forwards], [False, True])
         self.assertEqual([r["scheduled_tokens"] for r in forwards], [12288, 0])
         self.assertEqual(forwards[1]["num_tokens_across_dp"], [12288, 0])
@@ -104,8 +107,8 @@ class TestMoERankDiagnostics(unittest.TestCase):
 
         @diagnostics.trace_runner("sample_tokens")
         def sample(self, grammar_output):
-            with diagnostics.trace_forward(is_draft=True):
-                return layer_forward(SimpleNamespace(layer_name="draft.layers.0.moe"), MetadataOnlyTensor())
+            diagnostics.trace_forward_selection(is_draft=True)
+            return layer_forward(SimpleNamespace(layer_name="draft.layers.0.moe"), MetadataOnlyTensor())
 
         execute(self.runner, self.plan(8))
         output = sample(self.runner, None)
@@ -133,7 +136,7 @@ class TestMoERankDiagnostics(unittest.TestCase):
         for _ in range(5):
             trace.emit({"is_profile": True}, "startup")
         trace.emit({"is_profile": False}, "runtime")
-        self.assertEqual(len(self.rows), 4)
+        self.assertEqual(len(self.rows), 5)
         self.assertEqual(self.rows[-2]["event"], "limit_reached")
         self.assertEqual(self.rows[-1]["event"], "runtime")
 
@@ -183,11 +186,132 @@ class TestMoERankDiagnostics(unittest.TestCase):
         self.assertEqual(trace.identity["token_budget"], 12288)
         self.assertIn("HCCL_IF_IP", trace.identity["transport_env"])
 
+    def test_identity_emitted_once_and_events_are_compact(self):
+        self.trace.identity.update(host="node0", pid=1, token_budget=12288, ep={"rank": 4, "size": 32})
+        self.trace.emit({}, "first")
+        self.trace.emit({}, "second")
+        self.assertEqual([r["event"] for r in self.rows], ["worker_identity", "first", "second"])
+        self.assertEqual(self.rows[0]["ep"]["size"], 32)
+        self.assertNotIn("token_budget", self.rows[1])
+        self.assertEqual(self.rows[1]["ep_rank"], 4)
+
+    def test_real_platform_hook_propagates_main_and_draft_context(self):
+        # Execute the actual production hook with CPU stubs. A synthetic
+        # trace_forward test alone missed that MRV2 uses this other entry.
+        tree = ast.parse((ROOT / "vllm_ascend/platform.py").read_text())
+        hook = next(
+            n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "set_additional_forward_context"
+        )
+        hook.decorator_list = []
+        module = ast.Module(
+            body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), hook],
+            type_ignores=[],
+        )
+        namespace = {
+            "math": math,
+            "envs_ascend": envs,
+            "is_moe_model": lambda vc: True,
+            "QuantType": SimpleNamespace(NONE="none"),
+        }
+        forward = SimpleNamespace(
+            _is_decode_only_node=lambda vc: False,
+            get_mc2_mask=lambda: None,
+            get_mrv2_in_profile_run=lambda: False,
+            sync_v2_extra_kwargs=lambda vc: None,
+            select_moe_comm_method=lambda *a, **kw: SimpleNamespace(name="FUSED_MC2"),
+            use_cann_megamoe=lambda vc: True,
+        )
+        modules = {
+            "vllm_ascend.ascend_forward_context": forward,
+            "vllm_ascend.observability.moe_rank_diagnostics": diagnostics,
+            "vllm_ascend.ops.fused_moe.moe_comm_method": SimpleNamespace(get_moe_comm_method=lambda kind: "backend"),
+            "vllm_ascend.quantization.utils": SimpleNamespace(get_dynamic_mx_quant_scale_alg=lambda vc: 0),
+            "vllm.distributed": SimpleNamespace(
+                get_dp_group=lambda: SimpleNamespace(world_size=1), get_tensor_model_parallel_world_size=lambda: 2
+            ),
+            "vllm.config": SimpleNamespace(CUDAGraphMode=SimpleNamespace(NONE="none")),
+        }
+        config = SimpleNamespace(
+            use_v2_model_runner=True,
+            model_config=SimpleNamespace(runner_type="generate"),
+            speculative_config=SimpleNamespace(draft_model_config=SimpleNamespace(draft_moe_quant_type="none")),
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        )
+        exec(compile(ast.fix_missing_locations(module), "actual_platform_hook", "exec"), namespace)
+        with patch.dict(sys.modules, modules), diagnostics._scope(self.trace, {"local_exec": 1}, "execute_model"):
+            for draft in [False, True]:
+                config.model_config.runner_type = "draft" if draft else "generate"
+                result = namespace[hook.name](None, {}, config, None, 6, MetadataOnlyTensor("cpu"))
+                self.assertEqual(result["is_draft_model"], draft)
+                diagnostics.trace_event("mega_kernel_enter")
+            with patch.dict(os.environ, {"VLLM_ASCEND_MOE_RANK_DEBUG": "0"}):
+                without_trace = namespace[hook.name](None, {}, config, None, 6, MetadataOnlyTensor("cpu"))
+            self.assertEqual(without_trace, result)
+        kernels = [r for r in self.rows if r["event"] == "mega_kernel_enter"]
+        self.assertEqual([r["is_draft"] for r in kernels], [False, True])
+        self.assertEqual([r["local_forward"] for r in kernels], [1, 2])
+        selections = [r for r in self.rows if r["event"] == "forward_selection"]
+        self.assertTrue(all(r["comm_method"] == "FUSED_MC2" for r in selections))
+        self.assertIsNone(diagnostics._CURRENT.get())
+
     def test_environment_validation(self):
         with patch.dict(os.environ, {"VLLM_ASCEND_MOE_RANK_DEBUG": "yes"}), self.assertRaises(ValueError):
             _ = envs.VLLM_ASCEND_MOE_RANK_DEBUG
         with patch.dict(os.environ, {"VLLM_ASCEND_MOE_RANK_DEBUG_MAX_EVENTS": "0"}), self.assertRaises(ValueError):
             _ = envs.VLLM_ASCEND_MOE_RANK_DEBUG_MAX_EVENTS
+
+
+class TestMoERankSummary(unittest.TestCase):
+    def test_compact_and_old_records_profile_and_malformed(self):
+        summary = load_source("moe_rank_summary_cpu", "tools/diagnostics/summarize_moe_rank_trace.py")
+        header = {
+            "host": "p0",
+            "pid": 10,
+            "event": "worker_identity",
+            "configured_dp_size": 2,
+            "configured_tp_size": 2,
+            "ep": {"rank": 0, "size": 4},
+        }
+        event = {
+            "host": "p0",
+            "pid": 10,
+            "ep_rank": 0,
+            "dp_rank": 0,
+            "tp_rank": 0,
+            "event": "mega_kernel_enter",
+            "dummy_run": True,
+            "is_draft": False,
+            "wall_time_ns": 20,
+            "layer": "layers.2",
+        }
+        old = {
+            "host": "p1",
+            "pid": 20,
+            "event": "enter",
+            "stage": "mega_apply",
+            "ep": {"rank": 2, "size": 4},
+            "tp": {"rank": 0},
+            "dp_rank": 1,
+            "configured_dp_size": 2,
+            "configured_tp_size": 2,
+            "wall_time_ns": 20,
+        }
+        profile = {**old, "pid": 30, "is_profile": True}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "p.log"
+            path.write_text(
+                "".join("INFO [MoERankTrace] " + json.dumps(r) + "\n" for r in [header, event, old, profile])
+                + "[MoERankTrace] broken\n"
+            )
+            result = summary.summarize([path], since_ns=10)
+            self.assertEqual(result["missing_ep_ranks"], [1, 3])
+            self.assertEqual(result["malformed_lines"], 1)
+            self.assertEqual(result["workers"][0]["models"], ["target"])
+            self.assertEqual(result["workers"][1]["models"], ["unknown"])
+            self.assertEqual(len(result["workers"]), 2)
+            filtered = summary.summarize([path], expected_ep=4, layer="layers.2")
+            self.assertEqual(filtered["missing_ep_ranks"], [1, 2, 3])
+            self.assertEqual(filtered["workers"][0]["counts"]["mega_kernel_enter"], 1)
 
 
 if __name__ == "__main__":

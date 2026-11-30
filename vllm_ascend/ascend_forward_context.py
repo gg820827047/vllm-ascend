@@ -22,7 +22,6 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.mrv2_utils import use_v2_model_runner
-from vllm_ascend.observability.moe_rank_diagnostics import trace_forward
 from vllm_ascend.quantization.quant_type import A5_SUPPORT_MEGA_MOE_QUANT_TYPES, QuantType
 from vllm_ascend.utils import (
     has_layer_idx,
@@ -304,20 +303,10 @@ def set_ascend_forward_context(
                 mc2_mask[:num_actual_tokens] = True
                 mc2_mask[num_actual_tokens:] = False
                 forward_context.mc2_mask = mc2_mask
-        with trace_forward(
-            is_draft=is_draft_model,
-            comm_method=moe_comm_type.name if moe_comm_type is not None else None,
-            use_mega_moe=forward_context.use_mega_moe,
-            num_tokens=num_tokens,
-            num_actual_tokens=num_actual_tokens,
-            max_tokens_across_dp=max_tokens_across_dp,
-            num_tokens_across_dp=num_tokens_across_dp,
-            padded_num_tokens=getattr(forward_context, "padded_num_tokens", None),
-            mc2_capacity=get_mc2_tokens_capacity(),
-            graph_mode=str(aclgraph_runtime_mode),
-            in_profile_run=in_profile_run,
-        ):
+        try:
             yield
+        finally:
+            pass
 
 
 _mc2_tokens_capacity: int | None = None

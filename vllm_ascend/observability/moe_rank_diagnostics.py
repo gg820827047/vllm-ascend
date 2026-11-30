@@ -61,6 +61,7 @@ class RankTrace:
         self.forward_seq = 0
         self.call_seq = 0
         self.last_execution = None
+        self.identity_emitted = False
 
     def emit(self, scope, event, **fields):
         budget = "profile" if scope.get("is_profile") else "runtime"
@@ -71,14 +72,27 @@ class RankTrace:
         self.counts[budget] += 1
         if count == limit:
             event, fields = "limit_reached", {"budget": budget, "limit": limit}
+        if not self.identity_emitted:
+            self.identity_emitted = True
+            self._write({**self.identity, "schema": 2, "event": "worker_identity"})
+        identity = {key: self.identity.get(key) for key in ("host", "pid", "dp_rank", "device")}
+        identity.update(
+            ep_rank=self.identity.get("ep", {}).get("rank"),
+            tp_rank=self.identity.get("tp", {}).get("rank"),
+        )
         payload = {
-            **self.identity,
+            **identity,
             **scope,
             "event": event,
             "wall_time_ns": time.time_ns(),
             "monotonic_ns": time.monotonic_ns(),
             **fields,
         }
+        self._write(payload)
+
+    def _write(self, payload):
+        payload.setdefault("wall_time_ns", time.time_ns())
+        payload.setdefault("monotonic_ns", time.monotonic_ns())
         self.log("[MoERankTrace] %s", json.dumps(payload, separators=(",", ":"), sort_keys=True, default=_json_scalar))
 
 
@@ -198,18 +212,21 @@ def trace_runner(stage):
     return decorate
 
 
-@contextmanager
-def trace_forward(**fields):
+def trace_forward_selection(**fields):
+    """Record the MRV2 platform hook; the outer runner scope restores state.
+
+    The platform hook returns an extras dictionary before core installs its
+    forward context. Keep only diagnostic state here; never modify that dict.
+    """
     current = _CURRENT.get()
     if current is None:
-        yield
         return
     trace, parent = current
     trace.forward_seq += 1
     scope = {**parent, "local_forward": trace.forward_seq, "is_draft": fields.pop("is_draft")}
     fields["num_tokens_across_dp"] = cpu_values(fields.get("num_tokens_across_dp"))
-    with _scope(trace, scope, "forward_context", **fields):
-        yield
+    _CURRENT.set((trace, scope))
+    trace.emit(scope, "forward_selection", **fields)
 
 
 def trace_event(event, **fields):

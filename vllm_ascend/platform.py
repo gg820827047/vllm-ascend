@@ -32,6 +32,7 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
+from vllm_ascend import envs as envs_ascend
 from vllm_ascend.ascend_config import KVPPConfig, StairConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
@@ -755,6 +756,7 @@ class NPUPlatform(Platform):
             sync_v2_extra_kwargs,
             use_cann_megamoe,
         )
+        from vllm_ascend.observability.moe_rank_diagnostics import trace_forward_selection
         from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
         from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
         from vllm.distributed import get_dp_group, get_tensor_model_parallel_world_size
@@ -841,6 +843,20 @@ class NPUPlatform(Platform):
                 mc2_mask = reserved_mc2_mask[:padded_num_tokens]
                 mc2_mask[:num_actual_tokens] = True
                 mc2_mask[num_actual_tokens:] = False
+        if envs_ascend.VLLM_ASCEND_MOE_RANK_DEBUG:
+            trace_forward_selection(
+                is_draft=is_draft_model,
+                comm_method=moe_comm_type.name if moe_comm_type is not None else None,
+                use_mega_moe=use_cann_megamoe(vllm_config),
+                num_tokens=num_tokens,
+                max_tokens_across_dp=max_tokens_across_dp,
+                num_tokens_across_dp=(
+                    dp_metadata.num_tokens_across_dp_cpu if dp_metadata is not None else num_tokens_across_dp
+                ),
+                padded_num_tokens=padded_num_tokens,
+                graph_mode=str(cudagraph_runtime_mode),
+                in_profile_run=in_profile_run,
+            )
         return {
             "moe_comm_type": moe_comm_type,
             "moe_comm_method": moe_comm_method,

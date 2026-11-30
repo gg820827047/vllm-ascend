@@ -34,6 +34,43 @@ the first error. Do not only retain rank 0 or the last runtime kernel dump.
 grep -F '[MoERankTrace]' prefill.log > prefill.moe-ranks.log
 ```
 
+The current schema emits `worker_identity` once per runner, containing the full
+configuration and group membership. Following records carry only short worker
+identity and event fields. The collector below also accepts the older verbose
+schema, so existing logs can be analyzed without restarting a service.
+
+```bash
+# Put both P logs on the same analysis host. No vLLM/NPU imports are needed.
+python tools/diagnostics/summarize_moe_rank_trace.py p0.log p1.log --expected-ep 32
+
+# Restrict to the reproduction window, preserving earlier identity headers.
+python tools/diagnostics/summarize_moe_rank_trace.py p0.log p1.log \
+    --expected-ep 32 --since '2026-11-30T11:24:50+00:00'
+
+# A corresponding layer, or JSON with the detailed per-worker counters.
+python tools/diagnostics/summarize_moe_rank_trace.py p0.log p1.log \
+    --layer language_model.model.layers.22.mlp.experts --expected-ep 32
+python tools/diagnostics/summarize_moe_rank_trace.py p0.log p1.log --json > ranks.json
+```
+
+The short table lists one row per host/PID, with EP/DP/TP ranks, dummy/real and
+target/draft labels, MoE-layer and Mega-apply entries, kernel submissions and
+host returns, last layer and last host event. Counts span the selected logs/time
+window, not a verified common collective round. Missing members from one P log
+are expected when the other P log is not supplied. A limit marker, malformed
+JSON, process restart, or partial log limits coverage. Do not concatenate copied
+terminal snippets as a substitute for the original JSON log lines.
+
+The example timestamp uses UTC: the supplied `wall_time_ns=1796037895846172185`
+corresponds to `2026-11-30T11:24:55.846172+00:00` (19:24:55 in Shanghai).
+Use the timestamp in the JSON record to verify the timezone before filtering.
+
+An earlier probe version recorded forward selection only at the legacy runner
+context entry. MRV2 actually invokes `NPUPlatform.set_additional_forward_context`;
+the new hook records that production path and preserves its returned extras.
+Old records without `is_draft` stay labeled `unknown`; the collector does not
+infer target/draft from a layer name.
+
 Logs contain rank topology, shapes, dtypes, strides, scalar configuration and
 an allowlisted network/feature environment snapshot. Prompt text, request IDs,
 token IDs, routing tensor contents and device tensor values are not read.
@@ -44,14 +81,14 @@ Logging and CPU metadata formatting can perturb host timing.
 
 | Fields / event | Interpretation |
 | --- | --- |
-| `host`, `pid`, `dp_rank`, `dp_rank_local`, `device` | Worker identity; preserve host and PID to distinguish nodes/restarts. |
+| `host`, `pid`, `dp_rank`, `ep_rank`, `tp_rank`, `device` | Short worker identity. Full `dp_rank_local`, group membership and configuration appear in the one-time identity record. Preserve host/PID to distinguish nodes/restarts. |
 | `dp`, `ep`, `tp`, `pp` | Runtime group rank, size and global member list. `world_group_rank` is within the model world and is not necessarily an across-DP global rank. |
 | `configured_dp_size`, `configured_tp_size`, `token_budget`, `kv_role` | Parsed configuration, independent of runtime group membership. |
 | `transport_env` | Read-only IP/NIC/port/resource snapshot. Exported experimental flags are not proof that this source version consumes them. |
 | `local_exec`, `local_forward`, `local_call` | Local ordering aids, not common step IDs across ranks or machines. |
 | `stage=execute_model`, `event=enter` | Runner entry, with scheduled token/request counts and `dummy_run` / `is_profile`. Dummy work has no real request even when padded device inputs have rows. |
 | `stage=sample_tokens` | Sampling boundary; also covers draft work launched after the main execute call returns. |
-| `stage=forward_context`, `event=enter` | Selected `comm_method`, `use_mega_moe`, main/draft flag, local/actual/padded tokens and existing DP token vector. A non-CPU vector is described, never copied to CPU. |
+| `event=forward_selection` | Selected `comm_method`, `use_mega_moe`, main/draft flag, local/actual/padded tokens and existing DP token vector. A non-CPU vector is described, never copied to CPU. |
 | `stage=moe_layer`, `event=enter` | Layer entry before shared/routed work; includes input tensor metadata. |
 | `stage=routed_experts`, `event=enter` | Actual routed pipeline implementation, including non-Mega fallbacks, after input preparation. |
 | `stage=mega_apply`, `event=enter` | CANN MegaMoE path, routed input/top-k shapes, quantization and active-mask metadata. |
@@ -106,3 +143,16 @@ characters, a Chinese comma and incorrectly nested keys in the pasted script
 must be fixed in a saved script, but do not describe this successfully parsed
 runtime. `ASCEND_LOCAL_COMM_RES=1.3` is also used in official deployment examples;
 it is not, by itself, an invalid setting.
+
+## Later sample: DP16 x TP2, EP32
+
+The supplied 11:24:55 excerpt is a different configuration: DP16 x TP2 (EP32),
+`weight_nz_mode=1`, `HCCL_BUFFSIZE=4096`, and effective shared-expert DP enabled.
+DP2/DP5/DP7 show dummy work; DP5/EP11 reaches `mega_apply` for layer22. This
+rules out "none of these idle ranks enters MoE" for those observations only.
+It does not establish all 32 ranks' participation in one common kernel round.
+`scheduled_reqs=1` and six tokens in a dummy plan are synthetic inputs, not a
+new real request. Different layers printed near the same wall time can reflect
+asynchronous host submission and are not proof of mismatched collective order.
+The observed six input rows becoming 17 routed rows must be checked against that
+forward's DP maximum, padding, and TP splitting; it is not alone an overflow.
