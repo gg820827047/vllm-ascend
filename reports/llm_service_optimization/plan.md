@@ -1,8 +1,16 @@
 # LLM 服务请求全局视图与性能任务台账
 
-更新：2026-11-27。以 A3 / DeepSeek / vLLM-CANN 为主要优化对象，A5用于机制对照。结合既有profiling、固定源码和用户提供的对方项目清单，整理可验证方向、版本差异、责任分工与收益口径；对方报告数字不作为本服务实测收益。 11月25日补充128k/64并发调度日志、预算门限与受控实验，以及MRV2/Prefill/Decode/DSpark和客户端TTFT边界；仍未新增性能收益实测。
+更新：2026-12-01。以 A3 / DeepSeek / vLLM-CANN 为主要优化对象，A5用于机制对照。结合既有profiling、固定源码和用户提供的对方项目清单，整理可验证方向、版本差异、责任分工与收益口径；对方报告数字不作为本服务实测收益。 11月25日补充128k/64并发调度日志、预算门限与受控实验，以及MRV2/Prefill/Decode/DSpark和客户端TTFT边界；仍未新增性能收益实测。
 
-## 当前主线：P侧Device对照与验证
+## D侧新进展：Device时间闭合与优化顺序
+
+[D侧完整报告](../dsv41_a3_a5_decode/report.html)已补TP1、强制路由均衡样本。A3目标图51.52ms、草稿图4.38ms；A5为30.74ms、2.21ms。图batch槽位2／12、EP32／8，量化不同，不能作为硬件速度比。
+
+先验证额外Trace等采集干扰，再按槽位参考差额排序：路由专家 → Dispatch → Attention投影 → Indexer → HC。已有GMM1＋SwiGLU＋量化融合与共享专家多流，收益不能按未融合成本估计。位置主要在S7目标图，草稿头／Markov另列。
+
+分项独占＋跨模块重叠＋间隙与Device边界闭合；参考差额用于排序，10%列仅为算术情景。暂无优化后收益实测。
+
+## 既有P侧事项：Device对照与验证
 
 全局简版见 [执行位置、成本与任务](../dsv41_a3_a5_prefill/stage_brief.html)，实现证据见 [Device模块与源码对照](../dsv41_a3_a5_prefill/device_module_comparison/report.html)。
 
@@ -1810,3 +1818,9 @@ P侧4DP×4TP、128k/64并发、预算8192；保留四DP相邻窗口与计算公�
 G04采集规格及待填写manifest，不是新profiling结果。核实P侧总DP与每engine DP、实际EP、每步query/历史KV和专家token分布。现有A5未强制均衡；新A3样本不能自动生成跨硬件速度比。
 
 [对应资料](../dsv41_a3_a5_prefill/device_module_comparison/new_inputs.template.json)
+
+### E41 D侧Device时间账、算子差异与按差额排序的优化事项
+
+2026-12-01新包：A3 DP32×TP1/EP32、force EPLB与共享多流；A5 DP8×TP1/EP8。选中275个B2及59个B12稳定图对，目标图均值51.52/30.74ms、草稿图4.38/2.21ms。独占＋重叠＋间隙闭合。按槽位参考差额排序路由专家、Dispatch、Attention投影、Indexer、HC；差额不是可回收收益，暂无优化后数据。
+
+[对应资料](../dsv41_a3_a5_decode/report.html)

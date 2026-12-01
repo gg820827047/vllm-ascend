@@ -415,7 +415,17 @@ def render_markdown(data):
         "",
         f"更新：{data['date']}。{data['scope']}",
         "",
-        "## 当前主线：P侧Device对照与验证",
+        "## D侧新进展：Device时间闭合与优化顺序",
+        "",
+        "[D侧完整报告](../dsv41_a3_a5_decode/report.html)已补TP1、强制路由均衡样本。"
+        "A3目标图51.52ms、草稿图4.38ms；A5为30.74ms、2.21ms。图batch槽位2／12、EP32／8，量化不同，不能作为硬件速度比。",
+        "",
+        "先验证额外Trace等采集干扰，再按槽位参考差额排序：路由专家 → Dispatch → Attention投影 → Indexer → HC。"
+        "已有GMM1＋SwiGLU＋量化融合与共享专家多流，收益不能按未融合成本估计。位置主要在S7目标图，草稿头／Markov另列。",
+        "",
+        "分项独占＋跨模块重叠＋间隙与Device边界闭合；参考差额用于排序，10%列仅为算术情景。暂无优化后收益实测。",
+        "",
+        "## 既有P侧事项：Device对照与验证",
         "",
         "全局简版见 [执行位置、成本与任务](../dsv41_a3_a5_prefill/stage_brief.html)，"
         "实现证据见 [Device模块与源码对照](../dsv41_a3_a5_prefill/device_module_comparison/report.html)。",
