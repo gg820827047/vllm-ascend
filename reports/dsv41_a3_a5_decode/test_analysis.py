@@ -107,7 +107,7 @@ class ArchivedEvidenceTest(unittest.TestCase):
             self.assertEqual(len(recomputed), count)
         self.assertGreater(self.data["samples"]["A5"]["all_steps"][0]["target_ms"], 290)
 
-    def test_priorities_and_budget_scenarios_are_not_added_as_speedups(self):
+    def test_gap_rank_and_measured_share_have_different_denominators(self):
         tasks = task_plan(self.data)
         gaps = [r["reference_gap_ms"] for r in tasks]
         self.assertEqual(gaps, sorted(gaps, reverse=True))
@@ -116,7 +116,9 @@ class ArchivedEvidenceTest(unittest.TestCase):
         )
         for row in tasks:
             self.assertAlmostEqual(row["reference_gap_ms"], row["a3_ms"] - row["a5_ms"] * 2 / 12)
-            self.assertAlmostEqual(row["scenario_ms"], row["a3_ms"] * 0.1)
+            graph_ms = self.data["samples"]["A3"]["phases"][row["phase"]]["mean_ms"]
+            self.assertAlmostEqual(row["a3_share_percent"], row["a3_ms"] / graph_ms * 100)
+            self.assertTrue(row["next_step"] and row["deliverable"] and row["implement_after"])
             self.assertNotIn(row["module"], {"Engram", "Cross-module overlap", "Task gap"})
 
     def test_browser_payload_keeps_large_times_exact_and_does_not_mutate(self):
