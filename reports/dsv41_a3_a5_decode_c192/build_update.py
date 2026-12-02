@@ -97,6 +97,8 @@ def make_summary(samples, boundaries):
         draft_ms=sum(s["phases"]["draft"]["mean_ms"] for s in current) / 2,
         a5_target_ms=a5["phases"]["target"]["mean_ms"],
         a5_draft_ms=a5["phases"]["draft"]["mean_ms"],
+        outside_ms=sum(sum(r["mean_ms"] for r in v["outside_graph"].values()) for v in current) / 2,
+        a5_outside_ms=sum(r["mean_ms"] for r in a5["outside_graph"].values()),
     )
 
 
@@ -153,6 +155,7 @@ def compact_sample(key, sample):
         "shared_target_overlap_ms",
         "shape_evidence",
         "unlinked_types",
+        "outside_graph",
     ]
     result = {k: sample[k] for k in keep if k in sample}
     result.update(id=key, name=NAMES[key], origin_ns=str(sample["origin_ns"]))
@@ -224,6 +227,31 @@ def main():
                         - budgets["a5"].get(module, 0),
                     )
                 )
+    with (HERE / "outside_graph_tasks.csv").open("w", encoding="utf-8-sig", newline="") as out:
+        fields = [
+            "sample",
+            "stage",
+            "module",
+            "type",
+            "resident_ms_per_step",
+            "clipped_occurrences_per_step",
+            "shape",
+            "csv_line",
+        ]
+        writer = csv.DictWriter(out, fieldnames=fields, lineterminator="\n")
+        writer.writeheader()
+        for key in SAMPLE_ORDER:
+            for stage, block in data["samples"][key]["outside_graph"].items():
+                for row in block["types"]:
+                    writer.writerow(
+                        dict(
+                            sample=key,
+                            stage=stage,
+                            **{f: row[f] for f in fields if f in row},
+                            shape=row["witness"]["shape"],
+                            csv_line=row["witness"]["csv_line"],
+                        )
+                    )
     with (HERE / "operator_types.csv").open("w", encoding="utf-8-sig", newline="") as out:
         fields = [
             "sample",
@@ -306,6 +334,8 @@ def main():
         "A5_DEVICE": "a5_device_ms",
         "A5_PREFIX": "a5_before_device_ms",
         "A5_SPAN": "a5_worker_to_device_end_ms",
+        "OUTSIDE": "outside_ms",
+        "A5_OUTSIDE": "a5_outside_ms",
         "A5_TARGET": "a5_target_ms",
         "A5_DRAFT": "a5_draft_ms",
         "DELTA": "device_delta_ms",

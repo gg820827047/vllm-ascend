@@ -423,7 +423,9 @@ def render_markdown(data):
         "差额35.408ms是首任务前区间，其中约32.170ms与前一轮图交叠，不能全部当作Host计算。",
         "",
         "本轮A3／A5绝对差额前五：路由专家+7.112ms、投影+6.671ms、Indexer+3.561ms、HC+3.544ms、MoE通信+3.313ms。"
-        "[技术明细](../dsv41_a3_a5_decode_c192/details.html)区分既定量化／压缩／拓扑差异与可控实现。优先做HC小batch切核、RoPE＋写回原型；Indexer只改INT8前处理，草稿只改尾部小算子。不承诺将差额全部回收。",
+        "[技术明细](../dsv41_a3_a5_decode_c192/details.html)区分既定量化／压缩／拓扑差异与可控实现。"
+        "优先调HC Pre的M／K分核、开发HC Post二维并行分支和RoPE＋写回融合算子；"
+        "Indexer前处理及草稿尾是路径确认后再立项的候补。不承诺将差额全部回收。",
         "",
         "## 上一轮D侧基线：Device时间闭合与术语解释",
         "",

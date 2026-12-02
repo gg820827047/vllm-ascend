@@ -49,8 +49,8 @@ const {createHash} = require('node:crypto');
       for (const r of values) assert.ok(Math.abs(r.wall - r.sum) < 1e-9);
       scopes.push({scope: p, values});
     }
-    const facts = await evaluate(`({samples:keys.length,shapes:$('shape-summary').children.length,proofs:$('shape-proof').children.length,priorities:$('actions-body').children.length,missingAnchors:[...document.querySelectorAll('a[href^="#"]')].map(a=>a.getAttribute('href').slice(1)).filter(id=>!document.getElementById(id)),overflow:document.documentElement.scrollWidth>innerWidth})`);
-    assert.equal(facts.samples, 3);assert.equal(facts.shapes, 3);assert.equal(facts.proofs, 8);assert.equal(facts.priorities, 10);assert.deepEqual(facts.missingAnchors, []);assert.equal(facts.overflow, false);
+    const facts = await evaluate(`({samples:keys.length,shapes:$('shape-summary').children.length,proofs:$('shape-proof').children.length,priorities:$('actions-body').children.length,outsideRows:$('outside-time').children.length,hasConcreteActions:$('actions-body').textContent.includes('mDimNum')&&$('actions-body').textContent.includes('RopeScatterCache'),missingAnchors:[...document.querySelectorAll('a[href^="#"]')].map(a=>a.getAttribute('href').slice(1)).filter(id=>!document.getElementById(id)),overflow:document.documentElement.scrollWidth>innerWidth})`);
+    assert.equal(facts.samples, 3);assert.equal(facts.shapes, 3);assert.equal(facts.proofs, 8);assert.equal(facts.priorities, 10);assert.equal(facts.outsideRows, 6);assert.equal(facts.hasConcreteActions,true);assert.deepEqual(facts.missingAnchors, []);assert.equal(facts.overflow, false);
     assert.equal(await evaluate("document.body.textContent.includes('旧A3')||('old_a3' in D.samples)"), false);
     await evaluate(`$('shape-worker').value='a3_dp16';renderShapes();true`);
     assert.ok((await evaluate(`$('shape-proof').textContent`)).includes('[7,8192]'));

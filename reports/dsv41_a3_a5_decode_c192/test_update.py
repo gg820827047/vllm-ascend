@@ -12,6 +12,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "dsv41_a3_a5_decode"))
+from analyze_update import repair_shared_embedding_ancestry  # noqa: E402
 from build_update import make_summary, priorities  # noqa: E402
 from derive import derive  # noqa: E402
 from test_analysis import independent_budget  # noqa: E402
@@ -122,6 +123,41 @@ class UpdateEvidenceTest(unittest.TestCase):
         )
         self.assertAlmostEqual(
             summary["before_device_ms"] + summary["device_ms"], summary["worker_to_device_end_ms"], places=9
+        )
+
+    def test_logits_function_beats_shared_embedding_filename(self):
+        for sample in self.data["samples"].values():
+            self.assertFalse(
+                any(
+                    "MatMul" in row["type"] or "Rotary" in row["type"]
+                    for row in sample["type_stats"]
+                    if row["module"] == "Embedding"
+                )
+            )
+            row = next(
+                row
+                for stage in sample["outside_graph"].values()
+                for row in stage["types"]
+                if row["module"] == "Sampling/Head" and "MatMul" in row["type"]
+            )
+            self.assertTrue(any("compute_logits" in name for name in row["witness"]["parents"]))
+            # Replay the old ambiguous parent-file classification using the actual captured stack.
+            task = dict(module="Embedding", parents=row["witness"]["parents"])
+            repair_shared_embedding_ancestry(dict(steps=[dict(tasks=[task])]))
+            self.assertEqual(task["module"], "Sampling/Head")
+
+    def test_graph_external_windows_close_and_preserve_unobserved_time(self):
+        for sample in self.data["samples"].values():
+            outside = sample["outside_graph"]
+            expected = (
+                sample["mean_device_ms"] - sample["phases"]["target"]["mean_ms"] - sample["phases"]["draft"]["mean_ms"]
+            )
+            self.assertAlmostEqual(sum(stage["mean_ms"] for stage in outside.values()), expected, places=9)
+            for stage in outside.values():
+                self.assertAlmostEqual(sum(stage["exclusive_ms"].values()), stage["mean_ms"], places=9)
+            self.assertGreater(outside["before"]["exclusive_ms"].get("Task gap", 0), 0)
+        self.assertGreater(
+            self.data["samples"]["a5"]["outside_graph"]["before"]["exclusive_ms"]["Other-step/unlinked tasks"], 8
         )
 
     def test_worker_boundaries_preserve_integer_timestamps_and_overlap_limits(self):

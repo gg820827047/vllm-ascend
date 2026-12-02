@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import csv
 import gzip
 import io
@@ -15,16 +16,86 @@ HERE = Path(__file__).resolve().parent
 BASELINE = HERE.parent / "dsv41_a3_a5_decode"
 sys.path.insert(0, str(BASELINE))
 from analyze import inventory, shapes  # noqa: E402
-from derive import derive  # noqa: E402
+from derive import derive, wall_budget  # noqa: E402
+
+
+def repair_shared_embedding_ancestry(raw):
+    """A logits linear uses the embedding file; its function determines ownership."""
+    for step in raw["steps"]:
+        for row in step["tasks"]:
+            if row.get("module") != "Embedding":
+                continue
+            parents = " ".join(row.get("parents", [])).lower()
+            if any(name in parents for name in ("compute_logits", "logitsprocessor", "_get_logits", "_apply_head")):
+                row["module"] = "Sampling/Head"
+            elif any(name in parents for name in ("precompute_context", "precompute_and_store_context")):
+                row["module"] = "Draft-Context"
+            elif "rotary" in parents:
+                row["module"] = "KV/RoPE"
+            else:
+                continue
+            row["rule"] = "captured_function_over_shared_embedding_filename"
+            row["attribution"] = row["rule"]
+
+
+def outside_graph_breakdown(summary, selected):
+    """Clip task events to graph-external windows; uncovered time has no operator."""
+    stages = collections.defaultdict(list)
+    durations = collections.defaultdict(collections.Counter)
+    occurrences = collections.defaultdict(collections.Counter)
+    witnesses = {}
+    for step in selected:
+        target = next(g for g in step["graphs"] if g["phase"] == "target")
+        draft = next(g for g in step["graphs"] if g["phase"] == "draft")
+        windows = (
+            ("before", step["device_start"], target["s"]),
+            ("between", target["e"], draft["s"]),
+            ("after", draft["e"], step["device_end"]),
+        )
+        for stage, start, end in windows:
+            tasks = step["tasks"] + step["foreign_tasks"]
+            stages[stage].append(wall_budget(tasks, start, end)["ms"])
+            for row in step["tasks"]:
+                clipped = min(end, row["e"]) - max(start, row["s"])
+                if clipped <= 0:
+                    continue
+                key = (row["module"], row["type"])
+                durations[stage][key] += clipped
+                occurrences[stage][key] += 1
+                witnesses.setdefault(
+                    (stage, *key), {k: row.get(k) for k in ("shape", "output", "dtype", "csv_line", "parents")}
+                )
+    n = len(selected)
+    result = {}
+    for stage, budgets in stages.items():
+        modules = {k for b in budgets for k in b}
+        budget = {m: sum(b.get(m, 0) for b in budgets) / n for m in modules}
+        result[stage] = dict(
+            mean_ms=sum(budget.values()),
+            exclusive_ms=budget,
+            types=[
+                dict(
+                    module=m,
+                    type=t,
+                    resident_ms_per_step=ns / n / 1e6,
+                    clipped_occurrences_per_step=occurrences[stage][(m, t)] / n,
+                    witness=witnesses[(stage, m, t)],
+                )
+                for (m, t), ns in durations[stage].most_common()
+            ],
+        )
+    expected = summary["mean_device_ms"] - sum(summary["phases"][p]["mean_ms"] for p in ("target", "draft"))
+    assert abs(sum(r["mean_ms"] for r in result.values()) - expected) < 1e-9
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--raw-root", type=Path, required=True)
     parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--a5-cache", type=Path, required=True)
     args = parser.parse_args()
     args.cache.mkdir(parents=True, exist_ok=True)
-    baseline = json.loads(gzip.decompress((BASELINE / "analysis.json.gz").read_bytes()))
     result = {"samples": {}, "baseline_report": "../dsv41_a3_a5_decode/report.html"}
     for db in sorted(args.raw_root.glob("*/ASCEND_PROFILER_OUTPUT/ascend_pytorch_profiler_*.db")):
         rank = int(db.stem.rsplit("_", 1)[1])
@@ -35,7 +106,9 @@ def main():
         else:
             raw = inventory(db, "A3")
             cached.write_bytes(gzip.compress(json.dumps(raw, ensure_ascii=False).encode(), mtime=0))
-        summary, _ = derive(raw)
+        repair_shared_embedding_ancestry(raw)
+        summary, selected = derive(raw)
+        summary["outside_graph"] = outside_graph_breakdown(summary, selected)
         summary.update(
             display_label=f"A3 DP{rank}", rank=rank, archive="170_d0.tar.gz" if rank == 0 else "35_d16.tar.gz"
         )
@@ -84,7 +157,11 @@ def main():
             summary["mean_device_ms"],
             flush=True,
         )
-    result["samples"]["a5"] = baseline["samples"]["A5"]
+    a5_raw = json.loads(gzip.decompress((args.a5_cache / "a5_inventory.json.gz").read_bytes()))
+    repair_shared_embedding_ancestry(a5_raw)
+    summary, selected = derive(a5_raw)
+    summary["outside_graph"] = outside_graph_breakdown(summary, selected)
+    result["samples"]["a5"] = summary
     (HERE / "analysis.json.gz").write_bytes(
         gzip.compress(json.dumps(result, ensure_ascii=False, sort_keys=True).encode(), mtime=0)
     )
