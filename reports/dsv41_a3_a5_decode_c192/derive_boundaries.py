@@ -20,20 +20,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--raw-root", type=Path, required=True)
     parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--a5-cache", type=Path, required=True)
     args = parser.parse_args()
     data = json.loads(gzip.decompress((HERE / "analysis.json.gz").read_bytes()))
     result = {
         "method": (
             "Unique captured Worker.execute_model frame enclosing the recorded "
-            "ModelRunner.execute_model scope; same selected 65 steps."
+            "ModelRunner.execute_model scope; same selected steps as each module budget."
         ),
         "samples": {},
     }
-    for key in ("a3_dp0", "a3_dp16"):
-        rank = int(key.removeprefix("a3_dp"))
+    for key in ("a3_dp0", "a3_dp16", "a5"):
         sample = data["samples"][key]
-        raw = json.loads(gzip.decompress((args.cache / f"{key}_inventory.json.gz").read_bytes()))
-        db = next(args.raw_root.glob(f"dp{rank}_*/ASCEND_PROFILER_OUTPUT/ascend_pytorch_profiler_{rank}.db"))
+        cache = args.a5_cache if key == "a5" else args.cache
+        raw = json.loads(gzip.decompress((cache / f"{key}_inventory.json.gz").read_bytes()))
+        db = Path(sample["database"])
         with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
             names = [
                 (i, n)

@@ -422,8 +422,8 @@ def render_markdown(data):
         "DP0／DP16各选65轮。两卡样本均值Device窗口69.435ms；Worker入口至末任务完成104.843ms。"
         "差额35.408ms是首任务前区间，其中约32.170ms与前一轮图交叠，不能全部当作Host计算。",
         "",
-        "本轮按A3整轮Device成本排查：路由专家13.554ms、Attention投影9.209ms、MoE发送与回收6.877ms。"
-        "[技术明细](../dsv41_a3_a5_decode_c192/details.html)保留shape、源码、逐worker和A5参考；简版不作收益承诺。",
+        "本轮A3／A5绝对差额前五：路由专家+7.112ms、投影+6.671ms、Indexer+3.561ms、HC+3.544ms、MoE通信+3.313ms。"
+        "[技术明细](../dsv41_a3_a5_decode_c192/details.html)区分既定量化／压缩／拓扑差异与可控实现。优先做HC小batch切核、RoPE＋写回原型；Indexer只改INT8前处理，草稿只改尾部小算子。不承诺将差额全部回收。",
         "",
         "## 上一轮D侧基线：Device时间闭合与术语解释",
         "",

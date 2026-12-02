@@ -25,8 +25,8 @@ const {createHash} = require('node:crypto');
     await send('Page.navigate', {url: pathToFileURL(path.join(__dirname, 'report.html')).href});
     for (let i = 0; i < 100; i++) {if (await evaluate("document.querySelectorAll('#summary-table tbody tr').length===15")) break;await new Promise(r => setTimeout(r, 100));}
     await evaluate("document.documentElement.style.scrollBehavior='auto';true");
-    const brief = await evaluate(`(()=>{const rows=[...document.querySelectorAll('#summary-table tbody tr')];const totals=[...document.querySelectorAll('#summary-table tfoot tr')].map(r=>Number(r.cells[1].textContent));return {rows:rows.length,sum:rows.reduce((s,r)=>s+Number(r.cells[1].textContent),0),device:totals[0],prefix:totals[1],span:totals[2],historical:document.body.textContent.includes('旧A3')||document.body.textContent.includes('old_a3'),overflow:document.documentElement.scrollWidth>innerWidth}})()`);
-    assert.equal(brief.rows, 15);assert.ok(Math.abs(brief.sum-brief.device)<0.01);assert.ok(Math.abs(brief.prefix+brief.device-brief.span)<0.01);assert.equal(brief.historical, false);assert.equal(brief.overflow, false);
+    const brief = await evaluate(`(()=>{const rows=[...document.querySelectorAll('#summary-table tbody tr')];const totals=[...document.querySelectorAll('#summary-table tfoot tr')].map(r=>Number(r.cells[1].textContent));return {rows:rows.length,sum:rows.reduce((s,r)=>s+Number(r.cells[1].textContent),0),a5Sum:rows.reduce((s,r)=>s+Number(r.cells[2].dataset.ms),0),a5Device:Number(document.querySelector("#summary-table tfoot tr").cells[2].textContent),first:rows.slice(0,5).map(r=>r.dataset.module),device:totals[0],prefix:totals[1],span:totals[2],historical:document.body.textContent.includes('旧A3')||document.body.textContent.includes('old_a3'),overflow:document.documentElement.scrollWidth>innerWidth}})()`);
+    assert.equal(brief.rows, 15);assert.ok(Math.abs(brief.sum-brief.device)<0.01);assert.ok(Math.abs(brief.a5Sum-brief.a5Device)<0.01);assert.deepEqual(brief.first,["routed","projection","indexer","hc","communication"]);assert.ok(Math.abs(brief.prefix+brief.device-brief.span)<0.01);assert.equal(brief.historical, false);assert.equal(brief.overflow, false);
     let shot = await send('Page.captureScreenshot', {format: 'png', captureBeyondViewport: false});
     fs.writeFileSync(path.join(__dirname, 'preview-desktop.png'), Buffer.from(shot.data, 'base64'));
     await evaluate("document.getElementById('modules').scrollIntoView({block:'start'});true");
@@ -50,7 +50,7 @@ const {createHash} = require('node:crypto');
       scopes.push({scope: p, values});
     }
     const facts = await evaluate(`({samples:keys.length,shapes:$('shape-summary').children.length,proofs:$('shape-proof').children.length,priorities:$('actions-body').children.length,missingAnchors:[...document.querySelectorAll('a[href^="#"]')].map(a=>a.getAttribute('href').slice(1)).filter(id=>!document.getElementById(id)),overflow:document.documentElement.scrollWidth>innerWidth})`);
-    assert.equal(facts.samples, 3);assert.equal(facts.shapes, 3);assert.equal(facts.proofs, 8);assert.equal(facts.priorities, 12);assert.deepEqual(facts.missingAnchors, []);assert.equal(facts.overflow, false);
+    assert.equal(facts.samples, 3);assert.equal(facts.shapes, 3);assert.equal(facts.proofs, 8);assert.equal(facts.priorities, 10);assert.deepEqual(facts.missingAnchors, []);assert.equal(facts.overflow, false);
     assert.equal(await evaluate("document.body.textContent.includes('旧A3')||('old_a3' in D.samples)"), false);
     await evaluate(`$('shape-worker').value='a3_dp16';renderShapes();true`);
     assert.ok((await evaluate(`$('shape-proof').textContent`)).includes('[7,8192]'));

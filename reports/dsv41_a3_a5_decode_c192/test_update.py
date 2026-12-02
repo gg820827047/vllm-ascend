@@ -75,34 +75,51 @@ class UpdateEvidenceTest(unittest.TestCase):
                 got = independent_budget(own, graph["s"], graph["e"])
                 self.assertEqual(got, {k: round(v * 1e6) for k, v in graph["budget"]["ms"].items()})
 
-    def test_rank_uses_new_a3_cost_and_not_a5_batch_extrapolation(self):
+    def test_rank_uses_absolute_gap_without_batch_extrapolation(self):
         rows = priorities(self.data["samples"])
-        self.assertEqual(
-            [r["module"] for r in rows[:5]], ["MoE-RoutedExpert", "Attn-Proj", "MoE-Dispatch", "MHC/HC", "Indexer/DSA"]
-        )
+        self.assertEqual([r["id"] for r in rows[:5]], ["routed", "projection", "indexer", "hc", "communication"])
         changed = copy.deepcopy(self.data["samples"])
         changed["a5"]["batch_slots"] = 1
-        changed["a5"]["phases"]["target"]["exclusive_ms"] = {}
         self.assertEqual(priorities(changed), rows)
+        changed["a5"]["exclusive_ms"]["MoE-RoutedExpert"] = 100
+        self.assertEqual(priorities(changed)[-1]["id"], "routed")
         self.assertTrue(all(row["estimated_gain_ms"] is None for row in rows))
-        device_mean = sum(self.data["samples"][k]["mean_device_ms"] for k in ("a3_dp0", "a3_dp16")) / 2
         for row in rows:
             measured = (
-                sum(self.data["samples"][k]["exclusive_ms"].get(row["module"], 0) for k in ("a3_dp0", "a3_dp16")) / 2
+                sum(
+                    sum(self.data["samples"][k]["exclusive_ms"].get(m, 0) for m in row["modules"])
+                    for k in ("a3_dp0", "a3_dp16")
+                )
+                / 2
             )
             self.assertAlmostEqual(row["two_sample_mean_ms"], measured)
-            self.assertAlmostEqual(row["device_share_percent"], measured / device_mean * 100)
-            self.assertEqual(row["phase"], "full")
+            self.assertAlmostEqual(row["delta_ms"], measured - row["a5_ms"])
+        decisions = {r["id"]: r for r in rows}
+        self.assertLess(decisions["norm"]["delta_ms"], 0)
+        self.assertIsNone(decisions["routed"]["development_order"])
+        self.assertIsNone(decisions["projection"]["development_order"])
+        self.assertEqual(decisions["hc"]["development_order"], 1)
+        self.assertTrue(all(r["action"] and r["acceptance"] and r["fixed_or_unresolved"] for r in rows))
 
     def test_summary_partition_preserves_all_device_time(self):
         boundary = json.loads((HERE / "execution_boundaries.json").read_text())
         summary = make_summary(self.data["samples"], boundary)
         modules = [m for row in summary["rows"] for m in row["modules"]]
         self.assertEqual(len(modules), len(set(modules)))
-        raw = set(m for k in ("a3_dp0", "a3_dp16") for m in self.data["samples"][k]["exclusive_ms"])
+        raw = {m for sample in self.data["samples"].values() for m in sample["exclusive_ms"]}
         self.assertEqual(set(modules), raw)
         self.assertAlmostEqual(sum(row["ms"] for row in summary["rows"]), summary["device_ms"], places=9)
         self.assertAlmostEqual(sum(row["percent"] for row in summary["rows"]), 100, places=9)
+        self.assertAlmostEqual(sum(row["a5_ms"] for row in summary["rows"]), summary["a5_device_ms"], places=9)
+        self.assertAlmostEqual(
+            sum(row["accounting_delta_ms"] for row in summary["rows"]), summary["device_delta_ms"], places=9
+        )
+        engram = next(row for row in summary["rows"] if row["id"] == "engram")
+        self.assertFalse(engram["a5_observed"])
+        self.assertIsNone(engram["delta_ms"])
+        self.assertAlmostEqual(
+            summary["a5_before_device_ms"] + summary["a5_device_ms"], summary["a5_worker_to_device_end_ms"], places=9
+        )
         self.assertAlmostEqual(
             summary["before_device_ms"] + summary["device_ms"], summary["worker_to_device_end_ms"], places=9
         )

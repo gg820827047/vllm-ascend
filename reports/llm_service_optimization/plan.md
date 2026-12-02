@@ -6,7 +6,7 @@
 
 [192并发新报告](../dsv41_a3_a5_decode_c192/report.html)：并发192、D侧max_num_seqs=12；两份新A3主图仍为36 query／6条序列，草稿35 query／7条序列图容量。DP0／DP16各选65轮。两卡样本均值Device窗口69.435ms；Worker入口至末任务完成104.843ms。差额35.408ms是首任务前区间，其中约32.170ms与前一轮图交叠，不能全部当作Host计算。
 
-本轮按A3整轮Device成本排查：路由专家13.554ms、Attention投影9.209ms、MoE发送与回收6.877ms。[技术明细](../dsv41_a3_a5_decode_c192/details.html)保留shape、源码、逐worker和A5参考；简版不作收益承诺。
+本轮A3／A5绝对差额前五：路由专家+7.112ms、投影+6.671ms、Indexer+3.561ms、HC+3.544ms、MoE通信+3.313ms。[技术明细](../dsv41_a3_a5_decode_c192/details.html)区分既定量化／压缩／拓扑差异与可控实现。优先做HC小batch切核、RoPE＋写回原型；Indexer只改INT8前处理，草稿只改尾部小算子。不承诺将差额全部回收。
 
 ## 上一轮D侧基线：Device时间闭合与术语解释
 
@@ -1833,6 +1833,6 @@ G04采集规格及待填写manifest，不是新profiling结果。核实P侧总DP
 
 ### E42 D侧并发192重采样：主图36 query／6序列，草稿35 query／7序列容量
 
-35_d16和170_d0为新A3 DP16／DP0、EP32。用户确认并发192、max_num_seqs=12；两卡各70轮完整图对，选65轮。主图54.04／53.74ms、草稿约4.78ms、完整Device归属窗口约69.44ms。模块独占＋重叠＋间隙闭合。按A3自身成本排查路由专家、Attention投影、Dispatch、HC、Indexer；实际shape尚未与A5主图72 query对齐。
+2026-12-01新A3 DP0／DP16各选65轮；A5 DP0选59轮。A3／A5 Device为69.435／45.302ms；主图53.894／30.742ms；草稿4.783／2.207ms。按绝对差额排序并区分硬件、量化、压缩、EP与实现因素。可控原型具体到HC小batch切核、保持cache格式的RoPE＋写回、INT8 Indexer前处理及草稿尾融合，均须A3同条件前后测试。两边模块与Worker边界分别闭合。
 
 [对应资料](../dsv41_a3_a5_decode_c192/report.html)

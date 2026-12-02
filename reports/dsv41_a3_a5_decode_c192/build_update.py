@@ -15,22 +15,22 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 BASELINE = HERE.parent / "dsv41_a3_a5_decode"
 sys.path.insert(0, str(BASELINE))
-from build_report import ACTION_DETAILS, LABELS, NOTES  # noqa: E402
+from build_report import LABELS, NOTES  # noqa: E402
 
 SAMPLE_ORDER = ("a3_dp0", "a3_dp16", "a5")
 NAMES = {"a3_dp0": "A3 · DP0", "a3_dp16": "A3 · DP16", "a5": "A5参考 · DP0"}
 SUMMARY_GROUPS = (
-    ("routed", "路由专家计算", ("MoE-RoutedExpert",), "优先定位两次专家矩阵乘"),
-    ("projection", "Attention投影", ("Attn-Proj",), "优先定位Q/KV/O矩阵乘"),
-    ("communication", "MoE发送与回收", ("MoE-Dispatch", "MoE-Combine"), "优先核对收发量与卡间等待"),
-    ("hc", "HC隐藏状态混合", ("MHC/HC",), "核对更快接口及可合并操作"),
-    ("indexer", "Indexer历史token筛选", ("Indexer/DSA",), "核心算子测试；前处理融合预研"),
-    ("attention", "Attention计算", ("Attn-Core",), "固定KV长度测试核心算子"),
-    ("engram", "Engram", ("Engram",), "功能计算成本单列"),
-    ("sampling", "采样与输出头", ("Sampling/Head",), "核对草稿尾小算子融合空间"),
-    ("kv", "KV缓存与位置编码", ("KV/RoPE",), "编码、压缩、写回融合预研"),
-    ("norm", "归一化与量化", ("Norm/Quant",), "优先复用已有融合能力"),
-    ("embedding", "词表Embedding", ("Embedding",), "查表与搬运，优先级较低"),
+    ("routed", "路由专家计算", ("MoE-RoutedExpert",), "量化／EP不同；暂不把差额立为开发收益"),
+    ("projection", "Attention投影", ("Attn-Proj",), "BF16／FP8不同；不以更换精度作为本轮任务"),
+    ("communication", "MoE发送与回收", ("MoE-Dispatch", "MoE-Combine"), "EP32／EP8不同；暂不归为通信代码缺陷"),
+    ("hc", "HC隐藏状态混合", ("MHC/HC",), "优先做A3小batch HC tiling原型"),
+    ("indexer", "Indexer历史token筛选", ("Indexer/DSA",), "核心检索先隔离；只将INT8 Q／权重前处理列融合候选"),
+    ("attention", "Attention计算", ("Attn-Core",), "KV格式／检索工作量未对齐；暂不立实现任务"),
+    ("engram", "Engram", ("Engram",), "A5本样本未见；功能差异单列"),
+    ("sampling", "采样与输出头", ("Sampling/Head",), "候选：草稿尾Add→ArgMax→写回融合"),
+    ("kv", "KV缓存与位置编码", ("KV/RoPE",), "候选：保持压缩格式的RoPE＋cache写回融合"),
+    ("norm", "归一化与量化", ("Norm/Quant",), "A3本项更低，保持已有融合"),
+    ("embedding", "词表Embedding", ("Embedding",), "差额较小，暂缓"),
 )
 ACCOUNTING_ROWS = (
     ("overlap", "并行重叠区间", "Cross-module overlap", "多个模块同时运行，只计一次"),
@@ -40,101 +40,92 @@ ACCOUNTING_ROWS = (
 
 
 def make_summary(samples, boundaries):
-    """Partition the current A3 Device window, then reconcile the Worker span."""
+    """Use identical additive groups and unscaled absolute A3 minus A5 costs."""
     current = [samples[k] for k in SAMPLE_ORDER[:2]]
     device_ms = sum(s["mean_device_ms"] for s in current) / 2
-    raw_modules = set(m for s in current for m in s["exclusive_ms"])
+    a5 = samples["a5"]
+    raw_modules = {m for sample in samples.values() for m in sample["exclusive_ms"]}
     seen = set()
     rows = []
     for identifier, label, modules, action in SUMMARY_GROUPS:
         assert not seen.intersection(modules)
         seen.update(modules)
-        ms = sum(sum(s["exclusive_ms"].get(m, 0) for m in modules) for s in current) / 2
-        rows.append(dict(id=identifier, label=label, modules=list(modules), ms=ms, action=action, kind="module"))
+        rows.append(dict(id=identifier, label=label, modules=list(modules), action=action, kind="module"))
     account_modules = {r[2] for r in ACCOUNTING_ROWS}
-    other = sorted(raw_modules - seen - account_modules)
     rows.append(
         dict(
             id="other",
             label="其他计算与准备",
-            modules=other,
-            ms=sum(sum(s["exclusive_ms"].get(m, 0) for m in other) for s in current) / 2,
-            action="含Gate、共享专家及数据整理，见明细",
+            modules=sorted(raw_modules - seen - account_modules),
+            action="Gate、共享专家、Device元数据等逐项见明细；不整体立项",
             kind="module",
         )
     )
-    rows.sort(key=lambda r: -r["ms"])
     for identifier, label, module, action in ACCOUNTING_ROWS:
-        rows.append(
-            dict(
-                id=identifier,
-                label=label,
-                modules=[module],
-                ms=sum(s["exclusive_ms"].get(module, 0) for s in current) / 2,
-                action=action,
-                kind="accounting",
-            )
+        rows.append(dict(id=identifier, label=label, modules=[module], action=action, kind="accounting"))
+    for row in rows:
+        modules = row["modules"]
+        row["ms"] = sum(sum(s["exclusive_ms"].get(m, 0) for m in modules) for s in current) / 2
+        row["a5_ms"] = sum(a5["exclusive_ms"].get(m, 0) for m in modules)
+        row["a5_observed"] = any(m in a5["exclusive_ms"] for m in modules)
+        row["accounting_delta_ms"] = row["ms"] - row["a5_ms"]
+        row["delta_ms"] = row["accounting_delta_ms"] if row["a5_observed"] else None
+        row["percent"] = 100 * row["ms"] / device_ms
+    rows.sort(
+        key=lambda r: (
+            r["kind"] == "accounting",
+            r["delta_ms"] is None,
+            -(r["delta_ms"] or 0) if r["kind"] == "module" else 0,
         )
+    )
     assigned = [m for row in rows for m in row["modules"]]
     assert len(assigned) == len(set(assigned)) and set(assigned) == raw_modules
     assert abs(sum(r["ms"] for r in rows) - device_ms) < 1e-9
-    for row in rows:
-        row["percent"] = 100 * row["ms"] / device_ms
-    means = {
-        field: sum(boundaries["samples"][key]["means"][field] for key in SAMPLE_ORDER[:2]) / 2
-        for field in ("before_device_ms", "worker_to_device_end_ms", "prior_graph_overlap_ms")
-    }
+    assert abs(sum(r["a5_ms"] for r in rows) - a5["mean_device_ms"]) < 1e-9
+    fields = ("before_device_ms", "worker_to_device_end_ms", "prior_graph_overlap_ms")
+    means = {field: sum(boundaries["samples"][key]["means"][field] for key in SAMPLE_ORDER[:2]) / 2 for field in fields}
+    means.update({f"a5_{field}": boundaries["samples"]["a5"]["means"][field] for field in fields})
     assert abs(means["before_device_ms"] + device_ms - means["worker_to_device_end_ms"]) < 1e-9
     return dict(
         device_ms=device_ms,
+        a5_device_ms=a5["mean_device_ms"],
+        device_delta_ms=device_ms - a5["mean_device_ms"],
         **means,
         rows=rows,
-        sample_basis="A3 DP0、DP16各65轮；两卡样本均值，非32卡全组均值。",
+        sample_basis="A3 DP0、DP16各65轮的均值；A5 DP0为59轮。非全组均值。",
         target_ms=sum(s["phases"]["target"]["mean_ms"] for s in current) / 2,
         draft_ms=sum(s["phases"]["draft"]["mean_ms"] for s in current) / 2,
+        a5_target_ms=a5["phases"]["target"]["mean_ms"],
+        a5_draft_ms=a5["phases"]["draft"]["mean_ms"],
     )
 
 
 def priorities(samples):
-    """Order diagnostic work by measured A3 exposed cost, not scaled A5 gaps."""
-    new = [samples[k] for k in SAMPLE_ORDER[:2]]
-    graph_ms = sum(s["mean_device_ms"] for s in new) / 2
+    """Sort absolute gaps; keep immutable differences outside development claims."""
+    evidence = json.loads((HERE / "optimization_evidence.json").read_text())
     rows = []
-    for module, details in ACTION_DETAILS.items():
-        if module == "Sampling/Head":
+    for identifier, label, modules, _ in SUMMARY_GROUPS:
+        if identifier == "engram":
             continue
-        measured = [s["exclusive_ms"].get(module, 0) for s in new]
+        measured = [sum(samples[k]["exclusive_ms"].get(m, 0) for m in modules) for k in SAMPLE_ORDER[:2]]
         cost = sum(measured) / 2
-        meaning, kind, action, deliverable, implement_after = details
-        if module == "MoE-RoutedExpert":
-            action = (
-                "沿用已经统计的GMM1／GMM2耗时，补每专家实际有效token数；在A3单独运行同工作量、同INT8/NZ布局的算子基准。"
-            )
-        elif module == "MHC/HC":
-            action = (
-                "沿用HC Pre／Post类型统计，固定相同输入布局做A3单算子测试，检查是否存在更快等价接口或可消除的整理操作。"
-            )
-        elif module == "MoE-SharedExpert":
-            implement_after = (
-                "本轮约77–78%的共享分支任务已被其它MoE任务覆盖；保留既有多流，只有完整主图实测收益成立后才改变该分支。"
-            )
+        a5 = sum(samples["a5"]["exclusive_ms"].get(m, 0) for m in modules)
         rows.append(
             dict(
-                module=module,
-                meaning=meaning,
-                kind=kind,
-                action=action,
-                deliverable=deliverable,
-                implement_after=implement_after,
+                id=identifier,
+                label=label,
+                modules=list(modules),
                 a3_dp0_ms=measured[0],
                 a3_dp16_ms=measured[1],
                 two_sample_mean_ms=cost,
-                device_share_percent=100 * cost / graph_ms,
+                a5_ms=a5,
+                delta_ms=cost - a5,
                 phase="full",
                 estimated_gain_ms=None,
+                **evidence["decisions"][identifier],
             )
         )
-    rows.sort(key=lambda row: -row["two_sample_mean_ms"])
+    rows.sort(key=lambda row: -row["delta_ms"])
     for rank, row in enumerate(rows, 1):
         row["rank"] = rank
     return rows
@@ -214,7 +205,7 @@ def main():
         writer.writeheader()
         writer.writerows(tasks)
     with (HERE / "module_comparison.csv").open("w", encoding="utf-8-sig", newline="") as out:
-        fields = ["scope", "module", *[f"{k}_ms" for k in SAMPLE_ORDER]]
+        fields = ["scope", "module", *[f"{k}_ms" for k in SAMPLE_ORDER], "a3_mean_minus_a5_ms"]
         writer = csv.DictWriter(out, fieldnames=fields, lineterminator="\n")
         writer.writeheader()
         for scope in ("target", "draft", "full"):
@@ -225,7 +216,13 @@ def main():
             modules = sorted(set(m for b in budgets.values() for m in b))
             for module in modules:
                 writer.writerow(
-                    dict(scope=scope, module=module, **{f"{k}_ms": budgets[k].get(module, 0) for k in SAMPLE_ORDER})
+                    dict(
+                        scope=scope,
+                        module=module,
+                        **{f"{k}_ms": budgets[k].get(module, 0) for k in SAMPLE_ORDER},
+                        a3_mean_minus_a5_ms=sum(budgets[k].get(module, 0) for k in SAMPLE_ORDER[:2]) / 2
+                        - budgets["a5"].get(module, 0),
+                    )
                 )
     with (HERE / "operator_types.csv").open("w", encoding="utf-8-sig", newline="") as out:
         fields = [
@@ -257,6 +254,7 @@ def main():
         notes=NOTES,
         metadata=metadata,
         tasks=tasks,
+        optimization_evidence=json.loads((HERE / "optimization_evidence.json").read_text()),
         source=source,
         verification_source=verification,
         boundaries={
@@ -276,41 +274,57 @@ def main():
     (HERE / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
     with (HERE / "summary_modules.csv").open("w", encoding="utf-8-sig", newline="") as out:
         writer = csv.DictWriter(
-            out, fieldnames=["label", "ms", "percent", "kind", "action"], extrasaction="ignore", lineterminator="\n"
+            out,
+            fieldnames=["label", "ms", "a5_ms", "delta_ms", "accounting_delta_ms", "a5_observed", "kind", "action"],
+            extrasaction="ignore",
+            lineterminator="\n",
         )
         writer.writeheader()
         writer.writerows(summary["rows"])
     group_html = []
     for row in summary["rows"]:
         style = "accounting" if row["kind"] == "accounting" else ""
+        delta = f"{row['delta_ms']:+.3f}" if row["delta_ms"] is not None else "功能差异"
+        a5 = f"{row['a5_ms']:.3f}" if row["a5_observed"] else "未见（记账0）"
+        anchor = (
+            f"actions-{row['id']}" if row["id"] not in {"other", "engram", "overlap", "gap", "unlinked"} else "modules"
+        )
         group_html.append(
-            f'<tr class="{style}"><td>{html.escape(row["label"])}</td><td class="num">{row["ms"]:.3f}</td>'
-            f'<td class="num">{row["percent"]:.1f}%</td><td><a href="details.html#actions">{html.escape(row["action"])}</a></td></tr>'
+            f'<tr class="{style}" data-module="{row["id"]}"><td>{html.escape(row["label"])}</td><td class="num">{row["ms"]:.3f}</td>'
+            f'<td class="num" data-ms="{row["a5_ms"]}">{a5}</td><td class="num">{delta}</td>'
+            f'<td><a href="details.html#{anchor}">{html.escape(row["action"])}</a></td></tr>'
         )
     template = (HERE / "brief_template.html").read_text()
     result = template.replace("__ROWS__", "\n".join(group_html))
-    for token, field in {
+    fields = {
         "DEVICE": "device_ms",
         "PREFIX": "before_device_ms",
         "SPAN": "worker_to_device_end_ms",
         "PRIOR_OVERLAP": "prior_graph_overlap_ms",
         "TARGET": "target_ms",
         "DRAFT": "draft_ms",
-    }.items():
+        "A5_DEVICE": "a5_device_ms",
+        "A5_PREFIX": "a5_before_device_ms",
+        "A5_SPAN": "a5_worker_to_device_end_ms",
+        "A5_TARGET": "a5_target_ms",
+        "A5_DRAFT": "a5_draft_ms",
+        "DELTA": "device_delta_ms",
+    }
+    for token, field in fields.items():
         result = result.replace(f"__{token}__", f"{summary[field]:.3f}").replace(
             f"__{token}_SHORT__", f"{summary[field]:.2f}"
         )
-    top = [r for r in summary["rows"] if r["kind"] == "module"][:5]
-    max_ms = top[0]["ms"]
+    top = [r for r in summary["rows"] if r["kind"] == "module" and r["delta_ms"] is not None][:5]
+    max_ms = max(r["ms"] for r in top)
     result = result.replace(
         "__BARS__",
         "".join(
-            f'<div class="bar-row"><span>{html.escape(r["label"])}</span><div class="track"><i style="width:{100 * r["ms"] / max_ms:.2f}%"></i></div><b>{r["ms"]:.2f} ms</b></div>'
+            f'<div class="bar-row"><span>{html.escape(r["label"])}</span><div class="tracks"><i class="a3" style="width:{100 * r["ms"] / max_ms:.2f}%"></i><i class="a5" style="width:{100 * r["a5_ms"] / max_ms:.2f}%"></i></div><b>{r["ms"]:.2f} / {r["a5_ms"]:.2f}<br>差额 +{r["delta_ms"]:.2f} ms</b></div>'
             for r in top
         ),
     )
     (HERE / "report.html").write_text("\n".join(line.rstrip() for line in result.splitlines()) + "\n")
-    print("Built", HERE / "report.html", "priority order", [r["module"] for r in tasks[:5]])
+    print("Built", HERE / "report.html", "absolute-gap order", [r["id"] for r in tasks[:5]])
 
 
 if __name__ == "__main__":
