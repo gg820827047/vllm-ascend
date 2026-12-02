@@ -224,8 +224,10 @@ def derive(data):
             r.setdefault("attribution", r["rule"])
         target = next(g for g in step["graphs"] if g["phase"] == "target")
         draft = next(g for g in step["graphs"] if g["phase"] == "draft")
-        assert target["batch_slots"] == draft["batch_slots"]
+        # Target verification and draft graphs can select different padded
+        # sequence capacities. Neither capacity proves the valid request count.
         step["batch_slots"] = target["batch_slots"]
+        step["draft_batch_slots"] = draft["batch_slots"]
         step["target_ms"] = (target["e"] - target["s"]) / 1e6
         step["draft_ms"] = (draft["e"] - draft["s"]) / 1e6
         step["device_start"] = min([r["s"] for r in step["tasks"]] + [g["s"] for g in step["graphs"]])
@@ -274,6 +276,7 @@ def derive(data):
     phase_stats = {}
     for phase in ["target", "draft"]:
         gg = [next(g for g in s["graphs"] if g["phase"] == phase) for s in selected]
+        assert len({g["query_tokens"] for g in gg}) == 1, (label, phase, "mixed graph shapes need separate cohorts")
         kk = set(k for g in gg for k in g["budget"]["ms"])
         phase_stats[phase] = dict(
             mean_ms=statistics.mean((g["e"] - g["s"]) / 1e6 for g in gg),
@@ -285,6 +288,7 @@ def derive(data):
             suffix_ms=statistics.mean((g["e"] - g["backbone_end"]) / 1e6 for g in gg),
             exclusive_ms={k: statistics.mean(g["budget"]["ms"].get(k, 0) for g in gg) for k in kk},
             query_tokens=gg[0]["query_tokens"],
+            batch_slots=gg[0]["batch_slots"],
         )
     types = collections.defaultdict(list)
     for s in selected:
@@ -341,6 +345,12 @@ def derive(data):
             dict(dummy=d, batch_slots=b, count=n)
             for (d, b), n in collections.Counter((s["dummy"], s["batch_slots"]) for s in valid).items()
         ],
+        graph_pair_counts=[
+            dict(dummy=d, target_capacity=t, draft_capacity=p, count=n)
+            for (d, t, p), n in collections.Counter(
+                (s["dummy"], s["batch_slots"], s["draft_batch_slots"]) for s in valid
+            ).items()
+        ],
         selected_indices=[s["index"] for s in selected],
         selected_steps=len(selected),
         batch_slots=dominant,
@@ -364,6 +374,7 @@ def derive(data):
                     "index",
                     "dummy",
                     "batch_slots",
+                    "draft_batch_slots",
                     "s",
                     "e",
                     "host_end",

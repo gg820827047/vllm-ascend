@@ -1,8 +1,14 @@
 # LLM 服务请求全局视图与性能任务台账
 
-更新：2026-12-01。以 A3 / DeepSeek / vLLM-CANN 为主要优化对象，A5用于机制对照。结合既有profiling、固定源码和用户提供的对方项目清单，整理可验证方向、版本差异、责任分工与收益口径；对方报告数字不作为本服务实测收益。 11月25日补充128k/64并发调度日志、预算门限与受控实验，以及MRV2/Prefill/Decode/DSpark和客户端TTFT边界；仍未新增性能收益实测。
+更新：2026-12-02。以 A3 / DeepSeek / vLLM-CANN 为主要优化对象，A5用于机制对照。结合既有profiling、固定源码和用户提供的对方项目清单，整理可验证方向、版本差异、责任分工与收益口径；对方报告数字不作为本服务实测收益。 11月25日补充128k/64并发调度日志、预算门限与受控实验，以及MRV2/Prefill/Decode/DSpark和客户端TTFT边界；仍未新增性能收益实测。
 
-## D侧新进展：Device时间闭合与优化顺序
+## D侧192并发重采样：主图实际batch6
+
+[192并发新报告](../dsv41_a3_a5_decode_c192/report.html)：并发192、D侧max_num_seqs=12；两份新A3主图仍为36 query／6条序列，草稿35 query／7条序列图容量。DP0／DP16各选65轮，主图54.04／53.74ms、草稿约4.78ms、完整Device归属窗口约69.44ms。
+
+本轮按A3自身独占成本排查：路由专家 → Attention投影 → Dispatch → HC → Indexer。原A5主图72 query，EP、量化与KV差异仍在，不能直接给出硬件速度比。
+
+## 上一轮D侧基线：Device时间闭合与术语解释
 
 [D侧完整报告](../dsv41_a3_a5_decode/report.html)已补TP1、强制路由均衡样本。A3目标图51.52ms、草稿图4.38ms；A5为30.74ms、2.21ms。图batch槽位2／12、EP32／8，量化不同，不能作为硬件速度比。
 
@@ -1824,3 +1830,9 @@ G04采集规格及待填写manifest，不是新profiling结果。核实P侧总DP
 2026-12-01新包：A3 DP32×TP1/EP32、force EPLB与共享多流；A5 DP8×TP1/EP8。选中275个B2及59个B12稳定图对，目标图均值51.52/30.74ms、草稿图4.38/2.21ms。独占＋重叠＋间隙闭合。按槽位参考差额排序路由专家、Dispatch、Attention投影、Indexer、HC；差额不是可回收收益，暂无优化后数据。
 
 [对应资料](../dsv41_a3_a5_decode/report.html)
+
+### E42 D侧并发192重采样：主图36 query／6序列，草稿35 query／7序列容量
+
+35_d16和170_d0为新A3 DP16／DP0、EP32。用户确认并发192、max_num_seqs=12；两卡各70轮完整图对，选65轮。主图54.04／53.74ms、草稿约4.78ms、完整Device归属窗口约69.44ms。模块独占＋重叠＋间隙闭合。按A3自身成本排查路由专家、Attention投影、Dispatch、HC、Indexer；实际shape尚未与A5主图72 query对齐。
+
+[对应资料](../dsv41_a3_a5_decode_c192/report.html)

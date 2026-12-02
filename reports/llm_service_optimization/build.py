@@ -415,7 +415,16 @@ def render_markdown(data):
         "",
         f"更新：{data['date']}。{data['scope']}",
         "",
-        "## D侧新进展：Device时间闭合与优化顺序",
+        "## D侧192并发重采样：主图实际batch6",
+        "",
+        "[192并发新报告](../dsv41_a3_a5_decode_c192/report.html)：并发192、D侧max_num_seqs=12；"
+        "两份新A3主图仍为36 query／6条序列，草稿35 query／7条序列图容量。"
+        "DP0／DP16各选65轮，主图54.04／53.74ms、草稿约4.78ms、完整Device归属窗口约69.44ms。",
+        "",
+        "本轮按A3自身独占成本排查：路由专家 → Attention投影 → Dispatch → HC → Indexer。"
+        "原A5主图72 query，EP、量化与KV差异仍在，不能直接给出硬件速度比。",
+        "",
+        "## 上一轮D侧基线：Device时间闭合与术语解释",
         "",
         "[D侧完整报告](../dsv41_a3_a5_decode/report.html)已补TP1、强制路由均衡样本。"
         "A3目标图51.52ms、草稿图4.38ms；A5为30.74ms、2.21ms。图batch槽位2／12、EP32／8，量化不同，不能作为硬件速度比。",
