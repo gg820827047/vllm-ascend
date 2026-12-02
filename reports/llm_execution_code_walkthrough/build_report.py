@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build an offline, source-pinned walkthrough of Scheduler -> Ascend -> DSv4.1."""
+"""Build an offline, source-pinned walkthrough of Chat -> EngineCore -> Ascend."""
 # Keep explanatory prose and diagram labels intact.
 # ruff: noqa: E501
 
@@ -30,6 +30,286 @@ REPOS = {
 
 # Explicit line ranges are deliberate: show the actual call site as well as
 # its implementation, without importing torch or loading the NPU plugin.
+FRONTEND_SOURCES = [
+    (
+        "http-chat",
+        "frontend",
+        "core",
+        "vllm/entrypoints/openai/chat_completion/api_router.py",
+        54,
+        82,
+        "HTTP Chat Completions 入口",
+        "API Server 接收 /v1/chat/completions，再委派给 OpenAIServingChat。此时在前端进程，尚未进入 EngineCore 或 NPUWorker。",
+    ),
+    (
+        "chat-service",
+        "frontend",
+        "core",
+        "vllm/entrypoints/openai/chat_completion/serving.py",
+        258,
+        278,
+        "OpenAIServingChat.render_chat_request",
+        "检查模型和前端准入，再调用 OnlineRenderer.render_chat。正常 Chat API 先做聊天渲染与分词，再调用 engine_client.generate。",
+    ),
+    (
+        "chat-render",
+        "frontend",
+        "core",
+        "vllm/renderers/online_renderer.py",
+        773,
+        814,
+        "OnlineRenderer.preprocess_chat → Renderer.render_chat_async",
+        "合并 tools、模板和分词参数后调用 Renderer；若 PD 协议携带且允许复用 token IDs，则跳过模板和分词，不能默认 D 每次重做。",
+    ),
+    (
+        "renderer-route",
+        "frontend",
+        "core",
+        "vllm/renderers/registry.py",
+        18,
+        38,
+        "deepseek_v41 选择 DeepseekV4Renderer",
+        "此快照将 deepseek_v41 映射到共享 DeepseekV4Renderer 类，后者使用 V4.1 tokenizer；共享类名不表示消息编码变成 V4。",
+    ),
+    (
+        "chat-template",
+        "frontend",
+        "core",
+        "vllm/renderers/deepseek_v4.py",
+        69,
+        94,
+        "DeepseekV4Renderer.render_messages_async：聊天模板",
+        "解析 messages 后调用 _apply_chat_template_async，内部转到当前 tokenizer.apply_chat_template。make_async 使用同进程 "
+        "executor，不是另一次跨进程 RPC。",
+    ),
+    (
+        "v41-template",
+        "frontend",
+        "core",
+        "vllm/tokenizers/deepseek_v41.py",
+        54,
+        101,
+        "V4.1 tokenizer.apply_chat_template → encode_messages",
+        "规范化消息、tools、thinking、reasoning_effort，经 V4.1 encode_messages 生成 prompt。这里是专用编码器，不应统一写成 Jinja "
+        "模板；tokenize=False 返回文本，True 可直接返回 IDs。",
+    ),
+    (
+        "chat-tokenize",
+        "frontend",
+        "core",
+        "vllm/renderers/base.py",
+        1327,
+        1367,
+        "BaseRenderer.render_chat_async：渲染 → 分词 → EngineInput",
+        "等待 render_messages_async，再执行 tokenize_prompts_async 与 process_for_engine_async。常规文本路径得到携带 "
+        "prompt_token_ids 的 EngineInput。",
+    ),
+    (
+        "tokenizer-call",
+        "frontend",
+        "core",
+        "vllm/renderers/base.py",
+        628,
+        643,
+        "实际分词：tokenizer(prompt, **kwargs)",
+        "取 tokenizer 返回的 input_ids 构造 TokensPrompt；分词与套聊天模板是不同功能。",
+    ),
+    (
+        "tokenizer-bypass",
+        "frontend",
+        "core",
+        "vllm/renderers/base.py",
+        712,
+        734,
+        "已有 token IDs 时跳过文本编码",
+        "_tokenize_singleton_prompt_async 只在没有 prompt_token_ids / prompt_embeds 时做文本分词，防止把已有 IDs 再当作文本编码。",
+    ),
+    (
+        "renderer-owner",
+        "frontend",
+        "core",
+        "vllm/v1/engine/async_llm.py",
+        158,
+        184,
+        "AsyncLLM 持有 Renderer、InputProcessor 与引擎客户端",
+        "这些对象在初始化建立。renderer 负责渲染/分词；input_processor 转请求；engine_core 属性是跨进程客户端，不是前端进程内的 EngineCore 实例。",
+    ),
+    (
+        "renderer-share",
+        "frontend",
+        "core",
+        "vllm/entrypoints/generate/base/serving.py",
+        148,
+        154,
+        "Serving 复用 AsyncLLM 的 Renderer",
+        "Serving.self.renderer = engine_client.renderer。对象由 AsyncLLM 持有，但正常 Chat API 的模板调用发生在 generate() "
+        "之前；对象归属与调用先后要分开。",
+    ),
+    (
+        "chat-generate",
+        "frontend",
+        "core",
+        "vllm/entrypoints/openai/chat_completion/serving.py",
+        376,
+        410,
+        "Serving → engine_client.generate",
+        "把已渲染的 engine_input、SamplingParams、request_id、priority、可选 DP rank 交给 AsyncLLM.generate。本文按普通 n=1 "
+        "文本请求讲解。",
+    ),
+    (
+        "async-generate",
+        "frontend",
+        "core",
+        "vllm/v1/engine/async_llm.py",
+        735,
+        774,
+        "AsyncLLM.generate → add_request → 等待输出",
+        "generate 是异步生成器：注册请求后，从该请求 collector 取 RequestOutput 并 yield；它不在 API 进程直接运行 NPU 模型。",
+    ),
+    (
+        "input-process",
+        "frontend",
+        "core",
+        "vllm/v1/engine/async_llm.py",
+        471,
+        505,
+        "AsyncLLM.add_request：已渲染输入／原始文本分支",
+        "EngineInput 直接进 InputProcessor.process_inputs；原始文本走 process_inputs_async，可能分词。直接传原始文本不等同于 Chat API "
+        "messages，不会自动套聊天模板。",
+    ),
+    (
+        "request-fields",
+        "frontend",
+        "core",
+        "vllm/v1/engine/input_processor.py",
+        538,
+        555,
+        "构造 EngineCoreRequest：跨进程发送的数据",
+        "核心字段是 request_id、prompt_token_ids、sampling_params、arrival_time、priority、data_parallel_rank 等；不传 HTTP "
+        "handler、Renderer 或模型对象。",
+    ),
+    (
+        "async-submit",
+        "frontend",
+        "core",
+        "vllm/v1/engine/async_llm.py",
+        558,
+        578,
+        "AsyncLLM._add_request：先登记输出，再发送请求",
+        "先在 OutputProcessor 登记 request 与 collector，再 await engine_core.add_request_async。登记和发送完成都不等于进入 running。",
+    ),
+    (
+        "client-select",
+        "frontend",
+        "core",
+        "vllm/v1/engine/core_client.py",
+        137,
+        170,
+        "选择 AsyncMPClient／DPAsyncMPClient／DPLBAsyncMPClient",
+        "外部 DP 均衡用每 DP 客户端，内部均衡由客户端选择目标 EngineCore。请求不是复制给所有 DP；EP 参与与 idle dummy 是后续机制。",
+    ),
+    (
+        "request-send",
+        "frontend",
+        "core",
+        "vllm/v1/engine/core_client.py",
+        1296,
+        1299,
+        "EngineCoreClient.add_request_async：发送 ADD",
+        "设置 client_index、发送 ADD 并启动输出接收任务；await 发送不等待该请求模型执行完成。",
+    ),
+    (
+        "request-wire",
+        "frontend",
+        "core",
+        "vllm/v1/engine/core_client.py",
+        1238,
+        1257,
+        "第一次跨进程：Msgpack＋ZMQ send_multipart",
+        "请求类型和编码帧发给目标 EngineCore identity。底层可用 ipc:// 或 tcp://，依部署而定；这不是 HCCL 或 Mooncake KV 数据通道。",
+    ),
+    (
+        "core-receive",
+        "frontend",
+        "core",
+        "vllm/v1/engine/core.py",
+        1890,
+        1931,
+        "EngineCoreProc 输入 IO 线程：解码、初始化、入队",
+        "从 ZMQ 收 ADD，解码 EngineCoreRequest，调用 preprocess_add_request 后放入进程内 input_queue，此时没有调用模型。",
+    ),
+    (
+        "core-preprocess",
+        "frontend",
+        "core",
+        "vllm/v1/engine/core.py",
+        1089,
+        1111,
+        "preprocess_add_request：EngineCoreRequest → Request",
+        "创建调度使用的 Request、初始化 block hash 等状态，并可准备结构化输出 grammar；不是重新做 Chat Template 或分词。",
+    ),
+    (
+        "core-input-queue",
+        "frontend",
+        "core",
+        "vllm/v1/engine/core.py",
+        1573,
+        1601,
+        "EngineCore 主循环从 input_queue 取消息",
+        "input_queue 是同一 EngineCore 进程中的线程间队列。主循环取消息后交给 _handle_client_request，与跨进程 ZMQ 是两层机制。",
+    ),
+    (
+        "core-enqueue",
+        "frontend",
+        "core",
+        "vllm/v1/engine/core.py",
+        1674,
+        1684,
+        "ADD 分派 → EngineCore.add_request",
+        "ADD 交给 EngineCore.add_request，再由它调用 Scheduler.add_request；与执行每步工作的 EngineCore.step 是两个职责。",
+    ),
+    (
+        "scheduler-add",
+        "frontend",
+        "core",
+        "vllm/v1/engine/core.py",
+        531,
+        548,
+        "EngineCore.add_request → Scheduler.add_request",
+        "核对 connector 配置后交给 Scheduler。入队后仍需等 schedule 分配本 step token 与 KV 资源，才进入 Worker 执行链。",
+    ),
+    (
+        "scheduler-wait",
+        "frontend",
+        "core",
+        "vllm/v1/core/sched/scheduler.py",
+        2616,
+        2634,
+        "Scheduler 接收新请求并加入等待管理",
+        "普通新请求进入 _enqueue_waiting_request，保存到 requests。已有 streaming-input 请求有另一分支，本文主线不展开。",
+    ),
+    (
+        "frontend-output",
+        "frontend",
+        "core",
+        "vllm/v1/engine/async_llm.py",
+        825,
+        869,
+        "返回前端：AsyncLLM.output_handler → OutputProcessor",
+        "后台从 EngineCoreClient 收 EngineCoreOutputs，交给 OutputProcessor 并推入各请求 collector；generate 从对应队列取结果。",
+    ),
+    (
+        "detokenize",
+        "frontend",
+        "core",
+        "vllm/v1/engine/output_processor.py",
+        752,
+        779,
+        "OutputProcessor：增量反分词与停止串检查",
+        "有效输出 token 转成文本并处理 stop。Serving 还会结合 reasoning/tool parser 组织 Chat API 响应；反分词与 Worker 采样不同。",
+    ),
+]
+
 SOURCES = [
     (
         "entry",
@@ -491,7 +771,7 @@ def escape(value):
 def source_data():
     cache = {}
     result = []
-    for key, group, repo, path, start, end, title, description in SOURCES:
+    for key, group, repo, path, start, end, title, description in FRONTEND_SOURCES + SOURCES:
         r = REPOS[repo]
         if (repo, path) not in cache:
             cache[repo, path] = subprocess.check_output(
@@ -517,7 +797,7 @@ def source_data():
     return result
 
 
-def graph(name, nodes, edges):
+def graph(name, nodes, edges, clusters=()):
     header = """digraph G {
 graph [rankdir=TB, bgcolor="transparent", pad="0.2", nodesep="0.4", ranksep="0.45", fontname="Noto Sans CJK SC"];
 node [shape=box, style="rounded,filled", color="#bccbda", fontname="Noto Sans CJK SC", fontsize=13, margin="0.16,0.12"];
@@ -528,6 +808,11 @@ edge [fontname="Noto Sans CJK SC", fontsize=11, color="#5b6f84", arrowsize=0.7];
     for key, label, repo in nodes:
         color = REPOS[repo]["color"] if repo in REPOS else "#fff2dc"
         parts.append(f"{q(key)} [label={q(label)},fillcolor={q(color)},URL={q('#src-' + key)},tooltip={q(label)}];")
+    for index, (label, keys) in enumerate(clusters):
+        members = ";".join(q(key) for key in keys)
+        parts.append(
+            f'subgraph cluster_{name}_{index} {{ label={q(label)}; color="#9baebf"; style="rounded"; {members}; }}'
+        )
     for src, dst, label, style in edges:
         parts.append(f"{q(src)} -> {q(dst)} [label={q(label)},style={q(style)}];")
     parts.append("}")
@@ -558,11 +843,158 @@ def table(head, rows):
     )
 
 
+def frontend_section(ref):
+    """Connect frontend rendering to the existing per-step execution map.
+
+    Keep API ownership, process crossings and payload conversions explicit.
+    The graph shows request progress; waiting nodes do not call EngineCore.step.
+    """
+    nodes = [
+        ("http-chat", "POST /v1/chat/completions\nOpenAIServingChat", "core"),
+        ("chat-render", "OnlineRenderer.preprocess_chat\nRenderer.render_chat_async", "core"),
+        ("chat-template", "① DeepseekV4Renderer → V4.1 tokenizer\napply_chat_template / encode_messages", "core"),
+        ("chat-tokenize", "② BaseRenderer.tokenize_prompts_async\nprompt 文本 → token IDs → EngineInput", "core"),
+        ("async-generate", "③ AsyncLLM.generate → add_request\nInputProcessor → EngineCoreRequest", "core"),
+        ("request-send", "④ _add_request → EngineCoreClient\n先登记 collector，再发送 ADD", "core"),
+        ("core-receive", "⑤ EngineCoreProc 输入 IO 线程\n解码 → preprocess_add_request → input_queue", "core"),
+        ("core-enqueue", "⑥ 主循环取队列 → _handle_client_request\nEngineCore.add_request", "core"),
+        ("scheduler-wait", "Scheduler.add_request\n进入等待管理，尚未执行模型", "core"),
+        (
+            "engine-step",
+            "⑦ EngineCore.step / step_with_batch_queue\nScheduler.schedule → Executor.execute_model",
+            "core",
+        ),
+        ("rpc-recv", "⑧ WorkerProc → WorkerWrapperBase\n接收 execute_model 指令和计划", "core"),
+        ("npu-worker", "⑨ NPUWorker.execute_model\n→ Ascend Runner → DeepSeekV4.1（图2、图3）", "ascend"),
+    ]
+    edges = [
+        ("http-chat", "chat-render", "同一个 API 进程内调用", "solid"),
+        ("chat-render", "chat-template", "messages / tools / thinking 等参数", "solid"),
+        ("chat-template", "chat-tokenize", "常规文本路径；已有 IDs 可跳过编码", "solid"),
+        ("chat-tokenize", "async-generate", "Serving 调用 generate，传已渲染输入", "solid"),
+        ("async-generate", "request-send", "request_id / token IDs / sampling params", "solid"),
+        ("request-send", "core-receive", "跨进程①：ZMQ + Msgpack / ADD", "dashed"),
+        ("core-receive", "core-enqueue", "同进程 input_queue：IO 线程 → 主循环", "solid"),
+        ("core-enqueue", "scheduler-wait", "交给 Scheduler 接收请求", "solid"),
+        ("scheduler-wait", "engine-step", "主循环继续 step，由 schedule 决定何时选中", "dashed"),
+        ("engine-step", "rpc-recv", "跨进程②：Executor RPC 消息队列\n传 SchedulerOutput 执行计划", "dashed"),
+        ("rpc-recv", "npu-worker", "Worker 进程内 Python 方法调用", "solid"),
+    ]
+    diagram = graph(
+        "frontend",
+        nodes,
+        edges,
+        clusters=[
+            ("进程 A：API Server / CPU 前端", [key for key, _, _ in nodes[:6]]),
+            ("进程 B：目标 DP 的 EngineCore", [key for key, _, _ in nodes[6:10]]),
+            ("进程 C：Worker / 逻辑 NPU rank", [key for key, _, _ in nodes[10:]]),
+        ],
+    )
+    result = '<h2 id="frontend">图 0：从 Chat Template 接到 EngineCore 与 NPUWorker</h2>'
+    result += "<p>主线为普通 <code>/v1/chat/completions</code>、文本输入、n=1、V1 Engine＋multiproc＋MRV2。图展示请求前进路线；下游 step 由 EngineCore 主循环驱动，不是等待队列直接调用模型。</p>"
+    result += (
+        '<div class="note"><b>“在 AsyncLLM 里面”需要区分对象归属与调用时间：</b>'
+        "AsyncLLM 初始化时创建 Renderer，Serving 复用它；但正常 Chat API 的模板和分词在 "
+        "<code>AsyncLLM.generate()</code> 之前完成。<code>AsyncLLM.engine_core</code> "
+        "是 EngineCoreClient，真正的 EngineCore 在另一进程。"
+        + ref("renderer-owner", "对象创建源码")
+        + " · "
+        + ref("renderer-share", "Serving 复用源码")
+        + "</div>"
+    )
+    result += diagram
+    result += "<h3>同一条输入在每一层叫什么</h3>"
+    result += table(
+        ["位置", "数据形态", "这一步做什么／源码"],
+        [
+            ["Chat API", "messages / tools / chat_template_kwargs", "保留角色与工具等消息结构；" + ref("chat-service")],
+            [
+                "Chat Template",
+                "带角色、边界和 thinking 标记的 prompt 文本",
+                "本模式使用 V4.1 encode_messages，不一定是 Jinja；" + ref("v41-template"),
+            ],
+            [
+                "Renderer 分词后",
+                "EngineInput：prompt_token_ids 等",
+                "文本编码成 token IDs；若模板已返回 IDs，则不重复编码；" + ref("chat-tokenize"),
+            ],
+            [
+                "AsyncLLM / InputProcessor",
+                "EngineCoreRequest",
+                "补齐 request_id、sampling_params、priority 等；" + ref("request-fields"),
+            ],
+            [
+                "EngineCore IO 线程",
+                "Request，随后进入 input_queue",
+                "初始化调度请求与 block hash；不重新套模板；" + ref("core-preprocess"),
+            ],
+            [
+                "Scheduler → Worker",
+                "SchedulerOutput",
+                "一次 step 的 token 数、KV blocks、候选及 connector 计划；Worker 消费的是执行计划",
+            ],
+        ],
+    )
+    result += '<h3 id="frontend-ipc">两次请求通信，与并行通信分开看</h3>'
+    result += table(
+        ["哪一段", "机制", "传什么"],
+        [
+            [
+                "API Server → EngineCore",
+                "ZMQ，Msgpack 编码；部署决定 ipc:// 或 tcp://",
+                "ADD＋EngineCoreRequest；" + ref("request-wire"),
+            ],
+            ["EngineCore 的 IO 线程 → 主循环", "同进程 input_queue", "已初始化的 Request；" + ref("core-input-queue")],
+            [
+                "EngineCore / Executor → WorkerProc",
+                "multiproc RPC 广播/响应消息队列",
+                "execute_model 方法名＋SchedulerOutput；" + ref("rpc-send"),
+            ],
+            [
+                "WorkerWrapper → NPUWorker → Runner",
+                "同一 Worker 进程的 Python 调用",
+                "已绑定的 Ascend Worker 和 Runner 对象；" + ref("wrapper-execute"),
+            ],
+            [
+                "TP／EP ranks；P／D KV 交接",
+                "HCCL／Gloo；Mooncake 等 connector",
+                "并行同步、tensor 或 KV 数据；不是以上 ADD 请求通道",
+            ],
+        ],
+    )
+    result += "<h3>返回结果怎样回到 Chat API</h3><pre>Worker 的模型结果\n  → Executor → EngineCore → Scheduler.update_from_output\n  → EngineCoreOutputs ──ZMQ──→ API 进程的 EngineCoreClient\n  → AsyncLLM._run_output_handler → OutputProcessor\n      → 增量反分词 / stop 检查 → 对应请求的 collector\n  → AsyncLLM.generate 从队列取 RequestOutput 并 yield\n  → OpenAIServingChat：reasoning / tool 解析与格式组织\n  → stream=true 返回 SSE；否则收集为完整 JSON 响应</pre>"
+    result += (
+        "<p>返回入口："
+        + ref("frontend-output")
+        + " · "
+        + ref("detokenize")
+        + " · "
+        + ref("async-generate")
+        + "。请求未完成时会有后续输出；不是每个 Prefill chunk 都对客户端输出一个 token。</p>"
+    )
+    result += "<details><summary>入队、chunk、DP 与异步：四个容易混淆的点</summary><ul>"
+    result += "<li><b>发送完成不等于 running：</b>add_request 之后仍可能在输入队列、Scheduler 等待队列或远端 KV/grammar 等待中；schedule 选中并分配本步资源后才走 Worker 执行。</li>"
+    result += "<li><b>模板不随每个 chunk 重做：</b>普通固定输入在前端准备一次 token IDs，Scheduler 之后分步消费。直接给 AsyncLLM 原始文本可触发异步分词，但不自动等同于 Chat API messages 的模板流程。</li>"
+    result += (
+        "<li><b>先路由到目标 DP：</b>外部均衡使用每 DP 客户端，内部均衡由客户端选 EngineCore；不把每条 prompt 广播给所有 DP。EP 需要的通信与 dummy batch 是后续机制。"
+        + ref("client-select")
+        + "</li>"
+    )
+    result += "<li><b>三种 async 分开：</b>AsyncLLM 是前端异步请求/结果接口；AsyncScheduler 控制调度状态；MRV2 是 Worker 内的模型执行器。线程池异步渲染也不代表跨进程。</li></ul></details>"
+    result += (
+        "<p><b>与裸模型耗时范围的关系：</b>本段模板、分词、前端准入与 Scheduler 排队均发生在 Worker 模型执行边界之前；只采 Worker profiling 通常看不到它们。P/D 分离时，D 是否跳过模板/分词取决于实际 token IDs 转发协议。"
+        + ref("chat-render", "跳过条件源码")
+        + "</p>"
+    )
+    return result
+
+
 def main():
-    """Render the three diagrams, reader guide, and pinned source excerpts."""
+    """Render frontend and execution diagrams, reader guide and source excerpts."""
     data = source_data()
     by_id = {s["id"]: s for s in data}
     ref = lambda key, text=None: f'<a href="#src-{key}">{escape(text or by_id[key]["title"])}</a>'
+    frontend = frontend_section(ref)
     startup = graph(
         "startup",
         [
@@ -646,10 +1078,10 @@ def main():
         ],
     )
 
-    intro = """<p class="eyebrow">源码地图 · CANN 0.32 核对快照 · 2026-11-26</p>
-<h1>从 Scheduler 到 DeepSeekV4.1，代码怎样走过去</h1>
+    intro = """<p class="eyebrow">源码地图 · CANN 0.32 固定参考快照 · 更新 2026-12-02</p>
+<h1>从 Chat Template 到 NPU，代码怎样走过去</h1>
 <p class="lead">先记住：vLLM 负责组织请求与执行，vllm-ascend 提供 NPU 平台、Worker、Runner 和模型实现。启动时选好对象，每个 step 再沿这些对象调用；中间会通过继承多次复用 vLLM 的代码。</p>
-<div class="note">阅读顺序：先看图 1 的启动绑定，再看图 2 的每步执行，最后进入图 3 的模型层。蓝色为 vLLM，绿色为 vllm-ascend。点图中节点可跳到代码索引，再展开固定版本源码片段。</div>
+<div class="note">阅读顺序：先看图 0 的请求入口与两次进程通信，再看图 1 的启动绑定、图 2 的每步执行和图 3 的模型层。蓝色为 vLLM，绿色为 vllm-ascend。点图中节点可跳到代码索引，再展开固定版本源码片段。</div>
 <p><a href="../dsv41_a3_a5_prefill/execution_scope/report.html">回到模型执行耗时拆解</a> · <a href="../llm_service_optimization/index.html">性能优化总览</a> · <a href="sources.json">源码索引 JSON</a></p>
 """
     part1 = (
@@ -673,6 +1105,18 @@ def main():
     objects = table(
         ["在哪个对象里", "这个属性的实际内容", "不要混淆"],
         [
+            [
+                "AsyncLLM.renderer",
+                "DeepseekV4Renderer＋DeepSeekV4.1 tokenizer",
+                "Serving 复用此对象；Chat API 先渲染，再调用 generate",
+            ],
+            ["AsyncLLM.input_processor", "InputProcessor", "把已渲染输入转换成 EngineCoreRequest"],
+            [
+                "AsyncLLM.engine_core",
+                "AsyncMPClient / DPAsyncMPClient / DPLBAsyncMPClient",
+                "这是客户端；真正的 EngineCore 位于另一个进程",
+            ],
+            ["AsyncLLM.output_processor", "OutputProcessor", "反分词与按请求分发输出，不负责 NPU 模型 forward"],
             ["EngineCore.model_executor", "MultiprocExecutor", "负责进程间提交和结果收集，不是模型实例"],
             ["WorkerProc.worker", "WorkerWrapperBase", "通用包装器，不是最里面的 NPUWorker"],
             ["WorkerWrapperBase.worker", "NPUWorker", "这一步完成 vLLM Worker 接口到 Ascend Worker 实现的委派"],
@@ -735,6 +1179,11 @@ def main():
         ["你在 trace / 日志看到什么", "在此图中属于哪里", "怎样读"],
         [
             [
+                "apply_chat_template / tokenize / AsyncLLM.add_request",
+                "图0的API前端与请求提交",
+                "仅Worker trace通常看不到；需补API端采集，不能当作NPU模型执行",
+            ],
+            [
                 "SchedulerAdmission / Scheduler.schedule",
                 "EngineCore 的调度阶段",
                 "是决策与计划构造；不能把请求排队时间当 schedule 函数 CPU 耗时",
@@ -783,10 +1232,15 @@ def main():
         r = REPOS[s["repo"]]
         source_sections += f'<article id="src-{s["id"]}"><h3><span class="tag {s["repo"]}">{r["name"]}</span> {escape(s["title"])}</h3><p>{escape(s["description"])}</p><p class="path"><a href="{s["url"]}" target="_blank" rel="noopener">{escape(s["path"])}:{s["start"]}</a></p><details><summary>展开固定版本源码片段</summary><pre><code>{escape(s["snippet"])}</code></pre></details></article>'
     reading = (
-        '<h2 id="reading">建议先读这 8 处</h2><ol>'
+        '<h2 id="reading">先读前端 5 处，再接原来的执行主线</h2><ol>'
         + "".join(
             f"<li>{ref(key)}</li>"
             for key in [
+                "chat-template",
+                "chat-tokenize",
+                "async-submit",
+                "request-wire",
+                "core-receive",
                 "engine-step",
                 "scheduler",
                 "executor",
@@ -806,12 +1260,13 @@ def main():
         + REPOS["ascend"]["sha"]
         + "<br>本页为代码关系梳理，不修改运行时功能，不新增性能测量。</footer>"
     )
-    body = intro + part1 + part2 + part3 + part4 + part5 + profile + reading + source_sections + footer
+    body = intro + frontend + part1 + part2 + part3 + part4 + part5 + profile + reading + source_sections + footer
     nav = (
         "<nav>"
         + "".join(
             f'<a href="#{key}">{label}</a>'
             for key, label in [
+                ("frontend", "Chat→EngineCore→NPU"),
                 ("startup", "启动绑定"),
                 ("runtime", "每步执行"),
                 ("model", "模型内部"),
@@ -824,9 +1279,9 @@ def main():
         )
         + "</nav>"
     )
-    css = """*{box-sizing:border-box}body{margin:0;background:#eff3f7;color:#19334b;font:16px/1.85 system-ui,"Noto Sans CJK SC",sans-serif}main{max-width:1380px;margin:auto;padding:38px 44px 80px;background:white}h1{font-size:34px;line-height:1.35}h2{margin-top:48px;border-top:2px solid #e0e8f0;padding-top:18px;font-size:25px;scroll-margin-top:70px}h3{font-size:19px}p{max-width:1160px}a{color:#1663a5}.lead{font-size:18px;color:#46617b}.eyebrow,.path,footer{font-size:12px;color:#56718a}.path{overflow-wrap:anywhere}.note{background:#fff5df;border-left:4px solid #cd9b36;padding:16px 20px;margin:24px 0}.diagram,.scroll{overflow:auto;margin:20px 0}.diagram{background:#fbfcfe;padding:18px;border:1px solid #e1e8f0;border-radius:8px}.diagram svg{width:auto;max-width:100%;height:auto;display:block;margin:auto}pre{font:12px/1.8 ui-monospace,monospace;padding:15px;background:#f0f4f8;white-space:pre-wrap;overflow-wrap:anywhere;max-height:550px;overflow:auto}code{font-size:13px;background:#f0f4f8}table{width:100%;min-width:760px;border-collapse:collapse;font-size:13px}th,td{padding:11px;text-align:left;border-bottom:1px solid #dce5ee;vertical-align:top}th{background:#edf3f9}article{padding:10px 0 20px;border-bottom:1px solid #e1e8ef;scroll-margin-top:70px}article p{margin:10px 0}summary{cursor:pointer;color:#1663a5;font-size:13px}.tag{padding:3px 8px;border-radius:4px;font-size:12px;margin-right:6px}.core{background:#e7f0fc}.ascend{background:#e6f3e9}nav{display:flex;justify-content:center;gap:18px;flex-wrap:wrap;padding:9px;position:sticky;top:0;background:#17334b;z-index:1}nav a{color:white;text-decoration:none;font-size:13px}footer{margin-top:45px}li{margin:7px 0}@media(max-width:720px){main{padding:22px 16px}h1{font-size:27px}h2{font-size:22px}nav{gap:10px}.diagram{padding:8px}.diagram svg{min-width:620px;max-width:none}}@media print{nav{display:none}main{padding:0}.diagram svg{max-width:100%}details pre{max-height:none}.scroll{overflow:visible}table{min-width:0;font-size:10px}}"""
+    css = """*{box-sizing:border-box}body{margin:0;background:#eff3f7;color:#19334b;font:16px/1.85 system-ui,"Noto Sans CJK SC",sans-serif}main{max-width:1380px;margin:auto;padding:38px 44px 80px;background:white}h1{font-size:34px;line-height:1.35}h2{margin-top:48px;border-top:2px solid #e0e8f0;padding-top:18px;font-size:25px;scroll-margin-top:70px}h3{font-size:19px;overflow-wrap:anywhere}p{max-width:1160px}p,li{overflow-wrap:anywhere}a{color:#1663a5}.lead{font-size:18px;color:#46617b}.eyebrow,.path,footer{font-size:12px;color:#56718a}.path{overflow-wrap:anywhere}.note{background:#fff5df;border-left:4px solid #cd9b36;padding:16px 20px;margin:24px 0}.diagram,.scroll{overflow:auto;margin:20px 0}.diagram{background:#fbfcfe;padding:18px;border:1px solid #e1e8f0;border-radius:8px}.diagram svg{width:auto;max-width:100%;height:auto;display:block;margin:auto}pre{font:12px/1.8 ui-monospace,monospace;padding:15px;background:#f0f4f8;white-space:pre-wrap;overflow-wrap:anywhere;max-height:550px;overflow:auto}code{font-size:13px;background:#f0f4f8}table{width:100%;min-width:760px;border-collapse:collapse;font-size:13px}th,td{padding:11px;text-align:left;border-bottom:1px solid #dce5ee;vertical-align:top}th{background:#edf3f9}article{padding:10px 0 20px;border-bottom:1px solid #e1e8ef;scroll-margin-top:70px}article p{margin:10px 0}summary{cursor:pointer;color:#1663a5;font-size:13px}.tag{padding:3px 8px;border-radius:4px;font-size:12px;margin-right:6px}.core{background:#e7f0fc}.ascend{background:#e6f3e9}nav{display:flex;justify-content:center;gap:18px;flex-wrap:wrap;padding:9px;position:sticky;top:0;background:#17334b;z-index:1}nav a{color:white;text-decoration:none;font-size:13px}footer{margin-top:45px}li{margin:7px 0}@media(max-width:720px){main{padding:22px 16px}h1{font-size:27px}h2{font-size:22px}nav{gap:10px}.diagram{padding:8px}.diagram svg{min-width:620px;max-width:none}}@media print{nav{display:none}main{padding:0}.diagram svg{max-width:100%}details pre{max-height:none}.scroll{overflow:visible}table{min-width:0;font-size:10px}}"""
     (HERE / "report.html").write_text(
-        f'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Scheduler → Ascend → DeepSeekV4.1 代码地图</title><style>{css}</style></head><body>{nav}<main>{body}</main></body></html>'
+        f'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Chat Template → AsyncLLM → EngineCore → NPU 代码地图</title><style>{css}</style></head><body>{nav}<main>{body}</main></body></html>'
     )
     (HERE / "sources.json").write_text(
         json.dumps(
