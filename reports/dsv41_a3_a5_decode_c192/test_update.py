@@ -12,7 +12,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "dsv41_a3_a5_decode"))
-from build_update import priorities  # noqa: E402
+from build_update import make_summary, priorities  # noqa: E402
 from derive import derive  # noqa: E402
 from test_analysis import independent_budget  # noqa: E402
 
@@ -85,6 +85,43 @@ class UpdateEvidenceTest(unittest.TestCase):
         changed["a5"]["phases"]["target"]["exclusive_ms"] = {}
         self.assertEqual(priorities(changed), rows)
         self.assertTrue(all(row["estimated_gain_ms"] is None for row in rows))
+        device_mean = sum(self.data["samples"][k]["mean_device_ms"] for k in ("a3_dp0", "a3_dp16")) / 2
+        for row in rows:
+            measured = (
+                sum(self.data["samples"][k]["exclusive_ms"].get(row["module"], 0) for k in ("a3_dp0", "a3_dp16")) / 2
+            )
+            self.assertAlmostEqual(row["two_sample_mean_ms"], measured)
+            self.assertAlmostEqual(row["device_share_percent"], measured / device_mean * 100)
+            self.assertEqual(row["phase"], "full")
+
+    def test_summary_partition_preserves_all_device_time(self):
+        boundary = json.loads((HERE / "execution_boundaries.json").read_text())
+        summary = make_summary(self.data["samples"], boundary)
+        modules = [m for row in summary["rows"] for m in row["modules"]]
+        self.assertEqual(len(modules), len(set(modules)))
+        raw = set(m for k in ("a3_dp0", "a3_dp16") for m in self.data["samples"][k]["exclusive_ms"])
+        self.assertEqual(set(modules), raw)
+        self.assertAlmostEqual(sum(row["ms"] for row in summary["rows"]), summary["device_ms"], places=9)
+        self.assertAlmostEqual(sum(row["percent"] for row in summary["rows"]), 100, places=9)
+        self.assertAlmostEqual(
+            summary["before_device_ms"] + summary["device_ms"], summary["worker_to_device_end_ms"], places=9
+        )
+
+    def test_worker_boundaries_preserve_integer_timestamps_and_overlap_limits(self):
+        boundary = json.loads((HERE / "execution_boundaries.json").read_text())
+        for key, sample in boundary["samples"].items():
+            self.assertEqual([r["index"] for r in sample["records"]], self.data["samples"][key]["selected_indices"])
+            for row in sample["records"]:
+                start, first, end = (int(row[k]) for k in ("worker_entry_ns", "device_start_ns", "device_end_ns"))
+                self.assertLessEqual(start, first)
+                self.assertEqual(row["worker_to_device_end_ms"], (end - start) / 1e6)
+                self.assertEqual(row["before_device_ms"], (first - start) / 1e6)
+                self.assertEqual(row["device_window_ms"], (end - first) / 1e6)
+                self.assertLessEqual(row["prior_graph_overlap_ms"], row["before_device_ms"])
+                self.assertGreaterEqual(row["prior_graph_overlap_ms"], 0)
+                previous = [dict(s=int(g["start_ns"]), e=int(g["end_ns"]), module="prior") for g in row["prior_graphs"]]
+                overlap = independent_budget(previous, start, first).get("prior", 0)
+                self.assertEqual(overlap / 1e6, row["prior_graph_overlap_ms"])
 
 
 if __name__ == "__main__":

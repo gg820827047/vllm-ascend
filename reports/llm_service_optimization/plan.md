@@ -4,9 +4,9 @@
 
 ## D侧192并发重采样：主图实际batch6
 
-[192并发新报告](../dsv41_a3_a5_decode_c192/report.html)：并发192、D侧max_num_seqs=12；两份新A3主图仍为36 query／6条序列，草稿35 query／7条序列图容量。DP0／DP16各选65轮，主图54.04／53.74ms、草稿约4.78ms、完整Device归属窗口约69.44ms。
+[192并发新报告](../dsv41_a3_a5_decode_c192/report.html)：并发192、D侧max_num_seqs=12；两份新A3主图仍为36 query／6条序列，草稿35 query／7条序列图容量。DP0／DP16各选65轮。两卡样本均值Device窗口69.435ms；Worker入口至末任务完成104.843ms。差额35.408ms是首任务前区间，其中约32.170ms与前一轮图交叠，不能全部当作Host计算。
 
-本轮按A3自身独占成本排查：路由专家 → Attention投影 → Dispatch → HC → Indexer。原A5主图72 query，EP、量化与KV差异仍在，不能直接给出硬件速度比。
+本轮按A3整轮Device成本排查：路由专家13.554ms、Attention投影9.209ms、MoE发送与回收6.877ms。[技术明细](../dsv41_a3_a5_decode_c192/details.html)保留shape、源码、逐worker和A5参考；简版不作收益承诺。
 
 ## 上一轮D侧基线：Device时间闭合与术语解释
 

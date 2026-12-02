@@ -85,7 +85,6 @@ def main():
             flush=True,
         )
     result["samples"]["a5"] = baseline["samples"]["A5"]
-    result["samples"]["old_a3"] = baseline["samples"]["A3"]
     (HERE / "analysis.json.gz").write_bytes(
         gzip.compress(json.dumps(result, ensure_ascii=False, sort_keys=True).encode(), mtime=0)
     )
