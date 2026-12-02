@@ -99,7 +99,8 @@ class UpdateEvidenceTest(unittest.TestCase):
         self.assertLess(decisions["norm"]["delta_ms"], 0)
         self.assertIsNone(decisions["routed"]["development_order"])
         self.assertIsNone(decisions["projection"]["development_order"])
-        self.assertEqual(decisions["hc"]["development_order"], 1)
+        self.assertIsNone(decisions["hc"]["development_order"])
+        self.assertEqual(decisions["hc"]["implementation_tier"], 3)
         self.assertTrue(all(r["action"] and r["acceptance"] and r["fixed_or_unresolved"] for r in rows))
 
     def test_summary_partition_preserves_all_device_time(self):
@@ -159,6 +160,46 @@ class UpdateEvidenceTest(unittest.TestCase):
         self.assertGreater(
             self.data["samples"]["a5"]["outside_graph"]["before"]["exclusive_ms"]["Other-step/unlinked tasks"], 8
         )
+
+    def test_framework_then_existing_switches_then_kernel_work(self):
+        roadmap = json.loads((HERE / "framework_roadmap.json").read_text())
+        tiers = [row["tier"] for row in roadmap["work_items"]]
+        self.assertEqual(tiers, [1, 1, 1, 2, 2, 3])
+        self.assertIn("HC", roadmap["work_items"][-1]["change"])
+        for key in ("a3_dp0", "a3_dp16"):
+            roles = roadmap["qw_projection"][key]
+            self.assertEqual(roles["query_projection"]["calls_per_step"], 8)
+            self.assertEqual(roles["weight_projection"]["calls_per_step"], 8)
+            self.assertEqual(roles["key_projection_excluded"]["calls_per_step"], 4)
+        expected = (
+            sum(
+                sum(v[k]["resident_ms_per_step"] for k in ("query_projection", "weight_projection"))
+                for v in roadmap["qw_projection"].values()
+            )
+            / 2
+        )
+        self.assertAlmostEqual(roadmap["qw_projection_mean_ms"], expected)
+        self.assertAlmostEqual(expected, 0.21760986153846157)
+        samples = self.data["samples"]
+        for fusion in roadmap["fusions"]:
+            obs = fusion["observation"]
+            captured = next(
+                row
+                for row in samples["a5"]["type_stats"]
+                if row["phase"] == "target" and row["type"] == obs["type"] and row["module"] == obs["module"]
+            )
+            self.assertEqual(captured["calls_per_step"], obs["calls_per_step"])
+            self.assertEqual(captured["resident_ms_per_step"], obs["resident_ms_per_step"])
+        bucket = json.loads((HERE / "graph_bucket_trial.json").read_text())
+        self.assertEqual(
+            set(bucket["candidate_cudagraph_capture_sizes"]) - set(bucket["baseline_cudagraph_capture_sizes"]), {30}
+        )
+        self.assertEqual(bucket["baseline_prediction"], dict(target_query=36, draft_query=35))
+        self.assertEqual(bucket["candidate_prediction"], dict(target_query=36, draft_query=30))
+        self.assertIsNone(bucket["estimated_gain_ms"])
+        trials = json.loads((HERE / "switch_trials.json").read_text())
+        self.assertFalse(trials["static_only"]["enable_super_kernel"])
+        self.assertTrue(trials["static_only"]["enable_static_kernel"])
 
     def test_worker_boundaries_preserve_integer_timestamps_and_overlap_limits(self):
         boundary = json.loads((HERE / "execution_boundaries.json").read_text())

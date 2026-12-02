@@ -23,12 +23,12 @@ SUMMARY_GROUPS = (
     ("routed", "路由专家计算", ("MoE-RoutedExpert",), "量化／EP不同；暂不把差额立为开发收益"),
     ("projection", "Attention投影", ("Attn-Proj",), "BF16／FP8不同；不以更换精度作为本轮任务"),
     ("communication", "MoE发送与回收", ("MoE-Dispatch", "MoE-Combine"), "EP32／EP8不同；暂不归为通信代码缺陷"),
-    ("hc", "HC隐藏状态混合", ("MHC/HC",), "优先做A3小batch HC tiling原型"),
-    ("indexer", "Indexer历史token筛选", ("Indexer/DSA",), "核心检索先隔离；只将INT8 Q／权重前处理列融合候选"),
+    ("hc", "HC隐藏状态混合", ("MHC/HC",), "最后层：单算子调优，暂缓"),
+    ("indexer", "Indexer历史token筛选", ("Indexer/DSA",), "框架优先：核对已有QW融合接口及未命中原因"),
     ("attention", "Attention计算", ("Attn-Core",), "KV格式／检索工作量未对齐；暂不立实现任务"),
     ("engram", "Engram", ("Engram",), "A5本样本未见；功能差异单列"),
-    ("sampling", "采样与输出头", ("Sampling/Head",), "候选：草稿尾Add→ArgMax→写回融合"),
-    ("kv", "KV缓存与位置编码", ("KV/RoPE",), "候选：保持压缩格式的RoPE＋cache写回融合"),
+    ("sampling", "采样与输出头", ("Sampling/Head",), "先查已有采样融合／图覆盖，自研kernel后移"),
+    ("kv", "KV缓存与位置编码", ("KV/RoPE",), "先核对现成融合接口；保持A3精度及cache格式"),
     ("norm", "归一化与量化", ("Norm/Quant",), "A3本项更低，保持已有融合"),
     ("embedding", "词表Embedding", ("Embedding",), "差额较小，暂缓"),
 )
@@ -203,6 +203,11 @@ def main():
     boundaries = json.loads((HERE / "execution_boundaries.json").read_text())
     summary = make_summary(data["samples"], boundaries)
     tasks = priorities(data["samples"])
+    roadmap = json.loads((HERE / "framework_roadmap.json").read_text())
+    with (HERE / "framework_work_items.csv").open("w", encoding="utf-8-sig", newline="") as out:
+        writer = csv.DictWriter(out, fieldnames=list(roadmap["work_items"][0]), lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(roadmap["work_items"])
     with (HERE / "optimization_tasks.csv").open("w", encoding="utf-8-sig", newline="") as out:
         writer = csv.DictWriter(out, fieldnames=list(tasks[0]), lineterminator="\n")
         writer.writeheader()
@@ -282,6 +287,7 @@ def main():
         notes=NOTES,
         metadata=metadata,
         tasks=tasks,
+        roadmap=roadmap,
         optimization_evidence=json.loads((HERE / "optimization_evidence.json").read_text()),
         source=source,
         verification_source=verification,
@@ -324,6 +330,18 @@ def main():
         )
     template = (HERE / "brief_template.html").read_text()
     result = template.replace("__ROWS__", "\n".join(group_html))
+    fusion_rows = "".join(
+        f"<tr><td><strong>{html.escape(r['a5'])}</strong><br>{html.escape(r['module'])}</td>"
+        f'<td>{html.escape(r["scope"])}<br><span class="small">{r["observation"]["calls_per_step"]:.0f}次／{r["observation"]["resident_ms_per_step"]:.3f}ms</span></td>'
+        f'<td>{html.escape(r["a3"])}</td><td>{html.escape(r["status"])}<br><a href="details.html#fusion-{r["id"]}">接口／开关依据</a></td></tr>'
+        for r in roadmap["fusions"]
+    )
+    work_rows = "".join(
+        f"<tr><td><strong>{html.escape(r['category'])}</strong></td><td><strong>{html.escape(r['title'])}</strong><p>{html.escape(r['brief_change'])}</p></td>"
+        f'<td>{html.escape(r["brief_switch"])}</td><td><a href="details.html#work-{r["id"]}">证据、调用点与验收</a></td></tr>'
+        for r in roadmap["work_items"]
+    )
+    result = result.replace("__FUSION_ROWS__", fusion_rows).replace("__WORK_ROWS__", work_rows)
     fields = {
         "DEVICE": "device_ms",
         "PREFIX": "before_device_ms",
