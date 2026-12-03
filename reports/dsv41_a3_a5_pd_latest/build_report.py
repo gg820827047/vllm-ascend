@@ -290,7 +290,7 @@ def main():
         "<div class=small>DeepSeek V4.1 · 2026-12-03 新采集 · Device 模型执行</div><h1>A3／A5 P 与 D 模型执行对照</h1>"
     )
     header += "<p><b>D 的实际 12 请求、72／60 query 已对齐 A5；P 新包只有本地 dummy，不能刷新真实长 prefill 耗时。</b>比较始终保留硬件、量化、EP 与 KV 格式差异。</p>"
-    header += '<nav><a href="#decode">D 分模块</a><a href="#prefill">P 前后 20 层</a><a href="#questions">Engram／MQ-SMLA／KV 精度</a><a href="#next">下一步</a><a href="details.html">证据与口径</a></nav>'
+    header += '<nav><a href="#decode">D 分模块</a><a href="#prefill">P 前后 20 层</a><a href="#questions">Engram／MQ-SMLA／KV 精度</a><a href="#next">下一步</a><a href="details.html">证据与口径</a><a href="capture_prefill.html">P侧复采与一键验收</a></nav>'
     header += f"<div class=cards><div class=card>D 实际请求数<b>12 对 12</b><span class=small>主图 72；草稿图 60 query</span></div><div class=card>Device 任务窗口 A3／A5<b>{a3['mean_device_ms']:.2f}／{a5['mean_device_ms']:.2f} ms</b><span class=small>包括图外任务及间隙</span></div><div class=card>主模型图 A3／A5<b>{a3['phases']['target']['mean_ms']:.2f}／{a5['phases']['target']['mean_ms']:.2f} ms</b><span class=small>40 层及图内前后处理</span></div><div class=card>P 有效长 prefill<b>0 次</b><span class=small>16 Worker，23 次目标执行均为 dummy</span></div></div>"
     decode = '<section id="decode"><h2>D 侧按相同实际 batch 重新比较</h2>'
     decode += f"<p class=small>A3 为所采 D 节点 16 个 Worker 各自均值的等权平均，共 {sum(w['selected_steps'] for w in data['d_workers'])} 个 Worker 本地 step，每 Worker {data['d_worker_ranges']['selected_steps']['min']}～{data['d_worker_ranges']['selected_steps']['max']} 个；A5 为 DP0 的 {a5['selected_steps']} 个 step。不把这些本地 step 视为独立全局轮次或 32 卡均值。</p>"
