@@ -113,6 +113,7 @@ def main():
         HERE / "report.html",
         HERE / "details.html",
         HERE / "capture_prefill.html",
+        HERE / "optimization_tracking.html",
         HERE.parent / "dsv41_a3_a5_fusions/index.html",
         HERE.parent / "llm_service_optimization/index.html",
     ):
