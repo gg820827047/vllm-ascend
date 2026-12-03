@@ -290,9 +290,9 @@ def main():
     header = (
         "<div class=small>DeepSeek V4.1 · 2026-12-03 新采集 · Device 模型执行</div><h1>A3／A5 P 与 D 模型执行对照</h1>"
     )
-    header += "<p><b>D 的实际 12 请求、72／60 query 已对齐 A5；P 新包只有本地 dummy，不能刷新真实长 prefill 耗时。</b>比较始终保留硬件、量化、EP 与 KV 格式差异。</p>"
+    header += '<p><b>D 的实际12请求、72／60 query已对齐A5。</b>P已收到另一份复采：<a href="../dsv41_a3_a5_prefill_recapture/report.html">10_p.tar.gz：16次真实prefill、前后20层与模块对照</a>。本页下方P章节保留较早压缩包的dummy审计，不代表最新复采结论。</p>'
     header += '<nav><a href="#decode">D 分模块</a><a href="mindie_review.html">MindIE复核</a><a href="optimization_tracking.html">D侧优化跟踪表</a><a href="#prefill">P 前后 20 层</a><a href="#questions">Engram／MQ-SMLA／KV 精度</a><a href="#next">下一步</a><a href="details.html">证据与口径</a><a href="capture_prefill.html">P侧复采与一键验收</a></nav>'
-    header += f"<div class=cards><div class=card>D 实际请求数<b>12 对 12</b><span class=small>主图 72；草稿图 60 query</span></div><div class=card>Device 任务窗口 A3／A5<b>{a3['mean_device_ms']:.2f}／{a5['mean_device_ms']:.2f} ms</b><span class=small>包括图外任务及间隙</span></div><div class=card>主模型图 A3／A5<b>{a3['phases']['target']['mean_ms']:.2f}／{a5['phases']['target']['mean_ms']:.2f} ms</b><span class=small>40 层及图内前后处理</span></div><div class=card>P 有效长 prefill<b>0 次</b><span class=small>16 Worker，23 次目标执行均为 dummy</span></div></div>"
+    header += f"<div class=cards><div class=card>D 实际请求数<b>12 对 12</b><span class=small>主图 72；草稿图 60 query</span></div><div class=card>Device 任务窗口 A3／A5<b>{a3['mean_device_ms']:.2f}／{a5['mean_device_ms']:.2f} ms</b><span class=small>包括图外任务及间隙</span></div><div class=card>主模型图 A3／A5<b>{a3['phases']['target']['mean_ms']:.2f}／{a5['phases']['target']['mean_ms']:.2f} ms</b><span class=small>40 层及图内前后处理</span></div><div class=card>较早 P 包有效长 prefill<b>0 次</b><span class=small>16 Worker，23 次目标执行均为 dummy</span></div></div>"
     decode = '<section id="decode"><h2>D 侧按相同实际 batch 重新比较</h2>'
     decode += f"<p class=small>A3 为所采 D 节点 16 个 Worker 各自均值的等权平均，共 {sum(w['selected_steps'] for w in data['d_workers'])} 个 Worker 本地 step，每 Worker {data['d_worker_ranges']['selected_steps']['min']}～{data['d_worker_ranges']['selected_steps']['max']} 个；A5 为 DP0 的 {a5['selected_steps']} 个 step。不把这些本地 step 视为独立全局轮次或 32 卡均值。</p>"
     decode += table(
@@ -312,7 +312,7 @@ def main():
     decode += '<details><summary>本轮融合路径的新核对</summary><p>A3 D主图仍有40次GroupedMatmulSwigluQuant，不能再把GMM1＋SwiGLU＋量化列为缺项。A5主图仍见8次IndexerPrologueQw、3次CompressorV2、5次PostScatter、44次KV epilogue及40次Norm＋MX量化；新A3 D未出现对应类型。实际batch对齐后，这些路径差异仍存在，但A3兼容接口与精度约束仍需逐项核对。<a href="fusion_evidence.json">新D算子witness与计数</a></p></details>'
     decode += module_table(modules, (a3["mean_device_ms"], a5["mean_device_ms"]))
     decode += '<p class=small>上表按独占时间列模块，并将重叠、其他任务和间隙单列，因此总和等于 Device 任务窗口；四舍五入可能造成末位 0.01 ms 差异。算子持续时间之和不可直接相加替代墙钟时间。<a href="d_modules.csv">模块 CSV</a> · <a href="details.html#target">只看主模型图</a> · <a href="details.html#ranks">各 Worker 分布</a></p></section>'
-    prefill = '<section id="prefill"><h2>P 侧先确认是否采到真实 prefill</h2>'
+    prefill = '<section id="prefill"><h2>较早P包的采集审计（历史证据）</h2><p><a href="../dsv41_a3_a5_prefill_recapture/report.html">最新10_p.tar.gz已采到真实执行，查看新报告。</a>以下结论仅对应vllm_profile_ascend_pt_7.150.1.10.tar.gz。</p>'
     prefill += "<p class=note><b>新 P 包的 16 个 Worker 共 23 次目标模型调用，全部包在 _dummy_run 内；目标 query=6、草稿 query=5，真实长 prefill 调用为 0。</b>dummy 仍可能参与 EP 通信和远端 token 的专家计算，因此有 MoE 耗时也不代表本地执行了真实 128k prefill。</p>"
     prefill += table(
         ["P 侧范围", "本轮 A3", "已有 A5", "结论"],
@@ -402,7 +402,7 @@ def main():
         + footer
         + "</main></body></html>"
     )
-    detail = '<h1>采集证据与计时口径</h1><p><a href="report.html">返回简版</a> · <a href="analysis.json.gz">完整统计 JSON</a> · <a href="inputs.json">输入归档及 SHA256</a></p>'
+    detail = '<h1>采集证据与计时口径</h1><p class=note>P数据是较早压缩包的历史审计；<a href="../dsv41_a3_a5_prefill_recapture/report.html">最新10_p.tar.gz报告</a>已确认真实prefill。</p><p><a href="report.html">返回简版</a> · <a href="analysis.json.gz">完整统计 JSON</a> · <a href="inputs.json">输入归档及 SHA256</a></p>'
     detail += (
         '<section id="target"><h2>主模型图 40 层的可加和预算</h2>'
         + module_table(target_modules, (a3["phases"]["target"]["mean_ms"], a5["phases"]["target"]["mean_ms"]))
