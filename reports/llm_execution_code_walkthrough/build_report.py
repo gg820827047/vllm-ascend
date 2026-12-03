@@ -310,6 +310,129 @@ FRONTEND_SOURCES = [
     ),
 ]
 
+KV_SOURCES = [
+    (
+        "kv-match",
+        "kv-load",
+        "core",
+        "vllm/v1/core/sched/scheduler.py",
+        954,
+        991,
+        "查询外部 KV 命中和加载方式",
+        "Connector 返回外部可复用的 token 数及 load_kv_async；命中已计算的 KV 不表示数据已传到当前 Worker。ext_tokens=None 表示命中数量尚未确定，也会跳过请求。",
+    ),
+    (
+        "kv-new-tokens",
+        "kv-load",
+        "core",
+        "vllm/v1/core/sched/scheduler.py",
+        1109,
+        1129,
+        "异步加载时 num_new_tokens 为 0",
+        "0 表示本次不安排该请求的新模型计算，不表示请求长度或外部 KV 长度为 0。异步加载先接收 KV，后续调度才安排 forward。",
+    ),
+    (
+        "kv-allocate",
+        "kv-load",
+        "core",
+        "vllm/v1/core/sched/scheduler.py",
+        1253,
+        1293,
+        "分配 KV 接收空间并更新 Connector 计划",
+        "allocate_slots 为加载和计算准备 KV blocks；没有可用空间则不能继续。update_state_after_alloc 记录目标 blocks，实际搬运由 Worker 侧 Connector 执行。",
+    ),
+    (
+        "kv-admit",
+        "kv-load",
+        "core",
+        "vllm/v1/core/sched/scheduler.py",
+        1320,
+        1369,
+        "异步等待或同步进入 running 的分界",
+        "异步分支设置 WAITING_FOR_REMOTE_KVS 后 continue，不加入 running；同步分支先加入 running，需要外部 KV 时设置批次级 has_sync_kv_loads，随后标记 RUNNING。",
+    ),
+    (
+        "kv-plan",
+        "kv-load",
+        "core",
+        "vllm/v1/core/sched/scheduler.py",
+        1501,
+        1530,
+        "SchedulerOutput 携带计算计划及 KV 计划",
+        "num_scheduled_tokens 和 kv_connector_metadata 分别承载本步计算份额和 KV 加载/保存计划。没有给某请求安排 forward，不妨碍通过 Connector 元数据安排它的加载。",
+    ),
+    (
+        "kv-wait",
+        "kv-load",
+        "core",
+        "vllm/v1/core/sched/scheduler.py",
+        3175,
+        3189,
+        "后续调度检查异步 KV 是否接收完成",
+        "未收到完成反馈则跳过；完成后恢复 WAITING，曾被抢占的请求恢复 PREEMPTED。完成反馈本身不会直接把请求加入 running。",
+    ),
+    (
+        "kv-skip",
+        "kv-load",
+        "core",
+        "vllm/v1/core/sched/scheduler.py",
+        899,
+        932,
+        "扫描队列并跳过仍被阻塞的请求",
+        "先处理持有 KV blocks 的等待队列；还会检查 token/input budget 和活动请求数。KV 仍未完成时跳过该请求，允许继续查看后面的请求。",
+    ),
+    (
+        "kv-policy",
+        "kv-load",
+        "core",
+        "vllm/config/scheduler.py",
+        159,
+        165,
+        "调度策略不按 KV 完成时间排序",
+        "默认 fcfs，另可用 priority；在队列规则和资源约束下选择请求。KV 先完成意味着更早具备资格，不是更高的调度优先级。",
+    ),
+    (
+        "kv-pre-forward",
+        "kv-load",
+        "core",
+        "vllm/v1/worker/gpu/kv_connector.py",
+        70,
+        91,
+        "同步 KV 加载在 Worker 的 pre_forward 发起",
+        "has_sync_kv_loads 为真时在本步 forward 前调用 _start_load_kv；否则保留加载计划到 post_forward 再发起。该标志描述批次，不能当作 KV 完成标志。",
+    ),
+    (
+        "kv-worker-load",
+        "kv-load",
+        "core",
+        "vllm/v1/worker/gpu/kv_connector.py",
+        113,
+        145,
+        "调用 Connector 加载并收集传输结果",
+        "_start_load_kv 调用 Connector.start_load_kv；post_forward 发起尚未提交的加载并收集 finished_recving 等反馈。混合批次含同步加载时，加载入口可能提前到 pre_forward。",
+    ),
+    (
+        "kv-no-forward",
+        "kv-load",
+        "core",
+        "vllm/v1/worker/gpu/model_runner.py",
+        1729,
+        1748,
+        "计算 token 总数为 0 仍处理 KV",
+        "此处整批 total_num_scheduled_tokens 为 0 时走 kv_connector.no_forward，返回 Connector 结果而不执行这批请求的模型 forward。EP 其他 ranks 是否另需 dummy 参与属于另一层机制。",
+    ),
+    (
+        "kv-no-forward-hooks",
+        "kv-load",
+        "core",
+        "vllm/v1/worker/gpu/kv_connector.py",
+        153,
+        161,
+        "no_forward 仍执行 Connector 钩子",
+        "依次调用 pre_forward、finish_forward 和 post_forward，因此零计算批次仍能发起 KV 加载和反馈传输状态。",
+    ),
+]
+
 SOURCES = [
     (
         "entry",
@@ -771,7 +894,7 @@ def escape(value):
 def source_data():
     cache = {}
     result = []
-    for key, group, repo, path, start, end, title, description in FRONTEND_SOURCES + SOURCES:
+    for key, group, repo, path, start, end, title, description in FRONTEND_SOURCES + SOURCES + KV_SOURCES:
         r = REPOS[repo]
         if (repo, path) not in cache:
             cache[repo, path] = subprocess.check_output(
@@ -989,12 +1112,105 @@ def frontend_section(ref):
     return result
 
 
+def kv_load_section(ref):
+    """Separate scheduler admission from Worker transfer and model computation."""
+    result = '<h2 id="kv-load">KV 加载 同步与异步怎样进入 running</h2>'
+    result += "<p><b>同步可以先进入 running，再由 Worker 加载 KV；异步先等待 KV 完成，再争取进入 running。</b>两者都必须保证模型使用到的 KV 已就绪。这里的异步指 Connector 返回的 <code>load_kv_async</code>，与 <code>async_scheduling</code> 参数不同。</p>"
+    result += table(
+        ["路径", "Scheduler 与 Worker 的实际顺序", "进入 running 时 KV 是否已就绪"],
+        [
+            [
+                "同步 KV 加载",
+                "查询外部命中 → 资源检查 / 分配 blocks → 加入 running，设置 RUNNING 与 has_sync_kv_loads → 下发计划 → Worker pre_forward / start_load_kv → 必要 KV 就绪后 forward",
+                "不要求此时已传完；Worker 执行链负责在使用前完成加载。",
+            ],
+            [
+                "异步 KV 加载",
+                "查询外部命中 → 分配接收 blocks / 记录加载计划 → WAITING_FOR_REMOTE_KVS，暂不进入 running → Worker 发起后台加载 → 接收完成并反馈 Scheduler → 后续扫描恢复 WAITING → 满足队列和资源条件后进入 RUNNING → forward",
+                "正常接收成功后才具备准入资格；曾被抢占的请求恢复 PREEMPTED 后再调度。",
+            ],
+        ],
+    )
+    result += '<h3 id="kv-token-zero">num_new_tokens 为 0 是什么意思</h3>'
+    result += (
+        "<p><code>num_new_tokens</code> 是<b>本次给这个请求安排的新模型计算 token 数</b>，不是请求的输入长度，也不是本轮输出 token 数。异步加载分支将它设为 0，是因为本轮先搬运已有 KV，不执行该请求的 forward；请求的输入和待接收 KV 仍然可以很长。"
+        + ref("kv-new-tokens")
+        + "</p>"
+    )
+    result += "<pre>假设请求 A 在外部命中很长的前缀 KV：\n本轮：A 的 num_new_tokens = 0 → 分配接收空间、下发 KV 加载计划\n      A 保持 WAITING_FOR_REMOTE_KVS，不加入 running\n      同批次已就绪的请求 B 仍可以执行 forward\n后续：A 的 KV 接收成功并反馈 → 按正常规则安排 A 的剩余计算</pre>"
+    result += (
+        "<p><b>不表示整个 step 没有工作：</b>KV 加载计划放在 <code>kv_connector_metadata</code> 中；异步分支在写入计算 token 映射之前就 continue，因此 A 通常不出现在本轮 <code>num_scheduled_tokens</code> 中，而不是必须有一条 A:0。即使整批计算 token 总数为 0，MRV2 仍可走 <code>no_forward()</code> 处理 Connector 的加载与完成反馈。"
+        + ref("kv-plan")
+        + " · "
+        + ref("kv-no-forward")
+        + " · "
+        + ref("kv-no-forward-hooks")
+        + "</p>"
+    )
+    result += '<h3 id="kv-ready-order">KV 先完成不等于优先级更高</h3>'
+    result += (
+        "<p>A 先到但仍等待 KV，C 后到且 KV 已就绪时，Scheduler 可以跳过 A 而调度 C；如果扫描时两者都已就绪，按队列、调度策略和资源条件处理，<b>不按 KV 传输完成时间排序</b>。本版优先处理持有 KV blocks 的等待队列，队列策略默认 FCFS，也可配置 priority；已有 running 请求先于等待队列处理。"
+        + ref("kv-skip")
+        + " · "
+        + ref("kv-wait")
+        + " · "
+        + ref("kv-policy")
+        + "</p>"
+    )
+    result += "<details><summary>展开变量含义及源码分界</summary><ul>"
+    result += (
+        "<li><code>num_external_computed_tokens &gt; 0</code>：计划复用的外部已计算 KV 对应 token 数大于 0，不表示它已到达当前 Worker。"
+        + ref("kv-match")
+        + "</li>"
+    )
+    result += (
+        "<li><code>load_kv_async=True</code>：先记录 WAITING_FOR_REMOTE_KVS 并 continue，跳过 running 准入。接收完成后由后续调度恢复为 WAITING；完成回调不会直接加入 running。"
+        + ref("kv-admit")
+        + " · "
+        + ref("kv-wait")
+        + "</li>"
+    )
+    result += (
+        "<li><code>has_sync_kv_loads=True</code>：本批次至少包含一个需要同步加载外部 KV 的请求。它不是完成标志，也不是在这里决定同步模式；异步分支在它前面已经 continue。"
+        + ref("kv-admit")
+        + " · "
+        + ref("kv-pre-forward")
+        + "</li>"
+    )
+    result += (
+        "<li><code>allocate_slots / update_state_after_alloc</code>：分配接收与计算所需的 KV blocks，并记录 Connector 计划；不是在 Scheduler 中执行数据搬运。"
+        + ref("kv-allocate")
+        + "</li>"
+    )
+    result += (
+        "<li>Worker 在 pre_forward / post_forward 通过 Connector 发起加载。批次含同步加载时入口在 pre_forward；否则待提交的异步加载在 post_forward 发起，零计算批次也会执行这些钩子。"
+        + ref("kv-pre-forward")
+        + " · "
+        + ref("kv-worker-load")
+        + " · "
+        + ref("kv-no-forward-hooks")
+        + "</li>"
+    )
+    result += (
+        "<li>因 KV 尚未完成而跳过对应异步等待状态；skip_request 本身是通用操作，命中数量尚未查清、grammar 等条件未就绪也可能跳过。同步请求仍需先查清命中并通过预算、活动请求数和空间检查，才进入 running。"
+        + ref("kv-match")
+        + " · "
+        + ref("kv-skip")
+        + " · "
+        + ref("kv-allocate")
+        + "</li>"
+    )
+    result += "</ul></details>"
+    return result
+
+
 def main():
     """Render frontend and execution diagrams, reader guide and source excerpts."""
     data = source_data()
     by_id = {s["id"]: s for s in data}
     ref = lambda key, text=None: f'<a href="#src-{key}">{escape(text or by_id[key]["title"])}</a>'
     frontend = frontend_section(ref)
+    kv_load = kv_load_section(ref)
     startup = graph(
         "startup",
         [
@@ -1078,7 +1294,7 @@ def main():
         ],
     )
 
-    intro = """<p class="eyebrow">源码地图 · CANN 0.32 固定参考快照 · 更新 2026-12-02</p>
+    intro = """<p class="eyebrow">源码地图 · CANN 0.32 固定参考快照 · 更新 2026-12-03</p>
 <h1>从 Chat Template 到 NPU，代码怎样走过去</h1>
 <p class="lead">先记住：vLLM 负责组织请求与执行，vllm-ascend 提供 NPU 平台、Worker、Runner 和模型实现。启动时选好对象，每个 step 再沿这些对象调用；中间会通过继承多次复用 vLLM 的代码。</p>
 <div class="note">阅读顺序：先看图 0 的请求入口与两次进程通信，再看图 1 的启动绑定、图 2 的每步执行和图 3 的模型层。蓝色为 vLLM，绿色为 vllm-ascend。点图中节点可跳到代码索引，再展开固定版本源码片段。</div>
@@ -1230,7 +1446,8 @@ def main():
     source_sections += "<p>链接固定到已核对提交，片段通过 git show 从同一提交生成。源码读图不依赖线上 main 是否又变化；A5 的 dsnext 镜像不保证与本页逐行相同。索引展示的行号属于本页固定快照。</p>"
     for s in data:
         r = REPOS[s["repo"]]
-        source_sections += f'<article id="src-{s["id"]}"><h3><span class="tag {s["repo"]}">{r["name"]}</span> {escape(s["title"])}</h3><p>{escape(s["description"])}</p><p class="path"><a href="{s["url"]}" target="_blank" rel="noopener">{escape(s["path"])}:{s["start"]}</a></p><details><summary>展开固定版本源码片段</summary><pre><code>{escape(s["snippet"])}</code></pre></details></article>'
+        snippet = html.escape(s["snippet"], quote=False)
+        source_sections += f'<article id="src-{s["id"]}"><h3><span class="tag {s["repo"]}">{r["name"]}</span> {escape(s["title"])}</h3><p>{escape(s["description"])}</p><p class="path"><a href="{s["url"]}" target="_blank" rel="noopener">{escape(s["path"])}:{s["start"]}</a></p><details><summary>展开固定版本源码片段</summary><pre><code>{snippet}</code></pre></details></article>'
     reading = (
         '<h2 id="reading">先读前端 5 处，再接原来的执行主线</h2><ol>'
         + "".join(
@@ -1260,7 +1477,20 @@ def main():
         + REPOS["ascend"]["sha"]
         + "<br>本页为代码关系梳理，不修改运行时功能，不新增性能测量。</footer>"
     )
-    body = intro + frontend + part1 + part2 + part3 + part4 + part5 + profile + reading + source_sections + footer
+    body = (
+        intro
+        + frontend
+        + part1
+        + part2
+        + kv_load
+        + part3
+        + part4
+        + part5
+        + profile
+        + reading
+        + source_sections
+        + footer
+    )
     nav = (
         "<nav>"
         + "".join(
@@ -1269,6 +1499,7 @@ def main():
                 ("frontend", "Chat→EngineCore→NPU"),
                 ("startup", "启动绑定"),
                 ("runtime", "每步执行"),
+                ("kv-load", "KV 同步 / 异步"),
                 ("model", "模型内部"),
                 ("return", "采样/草稿"),
                 ("variants", "路径区别"),
