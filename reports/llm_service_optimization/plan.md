@@ -1,12 +1,18 @@
 # LLM 服务请求全局视图与性能任务台账
 
-更新：2026-12-02。以 A3 / DeepSeek / vLLM-CANN 为主要优化对象，A5用于机制对照。结合既有profiling、固定源码和用户提供的对方项目清单，整理可验证方向、版本差异、责任分工与收益口径；对方报告数字不作为本服务实测收益。 11月25日补充128k/64并发调度日志、预算门限与受控实验，以及MRV2/Prefill/Decode/DSpark和客户端TTFT边界；仍未新增性能收益实测。
+更新：2026-12-03。以 A3 / DeepSeek / vLLM-CANN 为主要优化对象，A5用于机制对照。结合既有profiling、固定源码和用户提供的对方项目清单，整理可验证方向、版本差异、责任分工与收益口径；对方报告数字不作为本服务实测收益。 11月25日补充128k/64并发调度日志、预算门限与受控实验，以及MRV2/Prefill/Decode/DSpark和客户端TTFT边界；仍未新增性能收益实测。
 
-## D侧192并发重采样：主图实际batch6
+## 12月3日最新P／D：D实际12请求，P仍需真实prefill
+
+[最新P／D报告](../dsv41_a3_a5_pd_latest/report.html)：D侧筛选实际12请求，主图72／草稿60 query已与A5对齐。所采16个Worker共224个本地step；各Worker均值等权聚合的Device窗口92.05／45.30ms，主图59.94／30.74ms。图外任务与间隙单列，不能全部当作算子差距或可回收收益。旧35→30图桶建议不适用于这轮。
+
+P本轮是2p2d、TP1且参数有变化；所采16个Worker的23次目标调用全部在dummy路径，尚未获得真实长prefill耗时。A5按0～19与20～39层拆分，但第20层11791 query，第21层起768。A3主Attention KV为BF16，Indexer K另为INT8；A5 MQ-SMLA与A3 SparseFlashMla是后端／cache ABI差异，不能当作已证实缺失融合。
+
+## 12月2日历史D侧重采样：主图实际batch6
 
 [192并发新报告](../dsv41_a3_a5_decode_c192/report.html)：并发192、D侧max_num_seqs=12；两份新A3主图仍为36 query／6条序列，草稿35 query／7条序列图容量。DP0／DP16各选65轮。两卡样本均值Device窗口69.435ms；Worker入口至末任务完成104.843ms。差额35.408ms是首任务前区间，其中约32.170ms与前一轮图交叠，不能全部当作Host计算。
 
-本轮A3／A5绝对差额前五：路由专家+7.112ms、投影+6.671ms、Indexer+3.561ms、HC+3.544ms、MoE通信+3.313ms。[技术明细](../dsv41_a3_a5_decode_c192/details.html)区分既定量化／压缩／拓扑差异与可控实现。先在图列表补30验证草稿去padding；再做框架调用／元数据复用和现有融合／编译开关，核内修改放最后。A5融合已观测，但A3同精度兼容性未确认；不将开关或模块差额当作已测收益。
+本轮A3／A5绝对差额前五：路由专家+7.112ms、投影+6.671ms、Indexer+3.561ms、HC+3.544ms、MoE通信+3.313ms。[技术明细](../dsv41_a3_a5_decode_c192/details.html)区分既定量化／压缩／拓扑差异与可控实现。该历史样本的补30图桶建议只针对35-query草稿图；最新60-query结果不适用。框架调用／元数据复用、现有融合先于核内修改。A5融合已观测，但A3同精度兼容性未确认；不将开关或模块差额当作已测收益。
 
 ## 上一轮D侧基线：Device时间闭合与术语解释
 
@@ -882,7 +888,7 @@ P0先形成证据与回归基础；P1做受控实验和低风险候选；P2为�
 | G01 / P0 | X / 分析 | 冻结真实基线与生效配置 | 待认领（部署 / 压测） | 待补齐；A3/A5的DP/TP、Runner、CANN和量化路径均不同；采集时完整脚本与最终core SHA不齐。 | 直接性能收益0；使后续结果可归因。 指标：环境/配置字段完整率；不同实验仅保留计划变量。 | — |
 | G02 / P0 | S0/S8 / 分析 | 建立请求级指标与固定压测集 | 待认领（部署 / 压测） | 待补齐；已有单机SWA bench与profiling；当前缺少匹配每批trace的完整端到端结果。 | 直接性能收益0；避免把超时丢请求或缓存命中变化当成加速。 指标：TTFT/TPOT p50/p95/p99；客户端ITL；tokens/s；SLO内完成量。 | G01 |
 | G03 / P0 | X / 分析 | 建立请求→step→rank→kernel关联与关键路径 | 待认领（性能分析 / 项目统筹） | 部分分析；已复核A3 DP0TP0 step1的Host/launch/device边界、目标461.233ms包络与draft尾部；仍不是完整请求链路。 已有11月25日窗口级准入证据，但缺少逐RequestID入队/首次调度与P/D首输出闭环，0.8秒不作为模型时长。 | 直接性能收益0；定位哪个阶段具有可释放时间。 指标：未覆盖设备空洞；CPU阻塞；通信/计算重叠；请求阶段等待。 | G01 / G02 |
-| G04 / P0 | S2/S3/S4 / 采集与分析 | 采集A3 2P2D、P侧32DP×TP1、128k输入的对照profiling | 待认领（部署 / 压测） | 待采集；用户提出下一轮A3目标拓扑2P2D、P侧32DP×TP1、128k输入；尚未采集。对照现有A5 DP8×TP1样本；两侧实际EP及MoE负载可能仍不同。 | 直接性能收益0；消除TP切分这一项差异，缩小工作量混杂，为Device优化排序提供基线。不能仅凭新拓扑承诺A3/A5倍率。 指标：逐模块shape/dtype/layout、query/KV/请求数、EP组及专家token分布；Device阶段墙钟/任务并集；多step波动。 | G01 / G02 / G03 |
+| G04 / P0 | S2/S3/S4 / 采集与分析 | 采集A3 2P2D、P侧32DP×TP1、128k输入的对照profiling | 待认领（部署 / 压测） | 已采到dummy；待补真实prefill；2026-12-03已收到2p2d、TP1新P包；所采节点16Worker共23次目标调用均在_dummy_run内，无真实长prefill。D包已筛出实际12请求；P其他参数也有变化，不能沿用旧A3 P结果。 | 直接性能收益0；消除TP切分这一项差异，缩小工作量混杂，为Device优化排序提供基线。不能仅凭新拓扑承诺A3/A5倍率。 指标：逐模块shape/dtype/layout、query/KV/请求数、EP组及专家token分布；Device阶段墙钟/任务并集；多step波动。 | G01 / G02 / G03 |
 | A01 / P0 | S1/S2/S6 / 分析 | 确认异步调度和Runner实际路径 | 待认领（vLLM / Ascend 框架开发） | 部分分析；A3 MRV2 trace出现async_output_busy_loop及跨step重叠；与参考core的异步已开启条件一致。A5为MRV1；准确镜像core SHA与解析值待补。 11月25日日志实际类为AsyncScheduler；此字段不能单独确认MRV2或有用Host准备已重叠，需核对Worker Runner最终类。 | 直接性能收益0；为异步调度A/B提供前提。 指标：可用Host准备重叠量；未隐藏的调度时间。 | G01 |
 | A02 / P0 | S2/S3/S4/S6/S7 / 分析 | 分类并追踪同步点的关键依赖 | 待认领（性能分析 / 项目统筹） | 部分分析；A3代表execute窗口有较多StreamWaitEvent，但未见阻塞式Synchronize；不能概括所有step。 | 直接性能收益0；只筛出值得修改的同步点。 指标：每类等待次数、墙钟、暴露时间；有因果关联的设备空洞。 | G03 / A01 |
 | A03 / P0 | S4/S8 / 分析 | 核对D2H与异步输出是否挡住流水 | 待认领（vLLM / Ascend 框架开发） | 部分分析；A3/A5都观察到采样输出D2H；长Event同步可能在后台get_output。 | 分析阶段直接收益0；若有暴露等待，优化上限由可隐藏的ΔT决定。 指标：D2H实际传输、消费等待、下一轮启动及客户端输出延迟。 | A02 |
@@ -973,7 +979,7 @@ P0先形成证据与回归基础；P1做受控实验和低风险候选；P2为�
 
 位置：S2 P 端 Host 输入准备 / S3 P 端模型计算 / S4 采样与结果回传。责任人：待认领；建议角色：部署 / 压测；协同：性能分析 / 项目统筹 / 模型适配开发 / NPU / CPU / 通信运维。
 
-1. 冻结2P2D启动清单；核实P侧32DP指两台P合计还是单engine值，保存各engine DP/TP/实际EP组与所有rank映射；不要由DP直接推断EP。
+1. 确认真实请求所在P／DP及采集时刻；补采非dummy长prefill，冻结本轮2p2d TP1启动清单并保存DP／EP映射。
 2. 使用同一128k输入，保存tokenizer与实际token数、并发/到达率、max-num-batched-tokens、long-prefill阈值及缓存状态。按A5有效step的query/历史KV/请求数选择对照窗口，不能仅匹配总prompt长度。
 3. 采集P侧完整EP组、连续多个稳定有效step，保留Device任务、shape/dtype/layout、stream/connection与低开销函数关联栈；用未采集时的请求级结果检查profiling扰动。
 4. 记录实际专家数/top-k、每专家token数和均衡方式。A5旧样本未强制均衡；A3强制均衡只控制A3自身，不自动使两侧MoE计算量相同。
@@ -983,7 +989,7 @@ P0先形成证据与回归基础；P1做受控实验和低风险候选；P2为�
 
 验收：按同一功能与时间边界复算表格；主干/草稿分开，通信不漏算不重复算；不可比行禁用速度比，未知配置明确留空。
 
-前置：G01 / G02 / G03。证据：E39 / E40。
+前置：G01 / G02 / G03。证据：E39 / E40 / E43。
 
 ### A01 确认异步调度和Runner实际路径
 
@@ -1833,6 +1839,12 @@ G04采集规格及待填写manifest，不是新profiling结果。核实P侧总DP
 
 ### E42 D侧并发192重采样：主图36 query／6序列，草稿35 query／7序列容量
 
-A3 DP0／DP16各65轮、A5 DP0为59轮；Device为69.435／45.302ms，模块与图外三段分别闭合。开发顺序为vllm-ascend框架调用／元数据复用→既有融合／编译开关→新增或修改单算子。A5已观测IndexerPrologueQw、CompressorV2、KvCompressEpilogV2；A3同精度兼容接口未确认，GMM1＋SwiGLU＋量化已融合。Q／weight两类投影约0.218ms，不再把4次K投影混作QW预算。所有数值为基线，暂无优化后收益。新增近期框架配置试验：原capture sizes补30，验证草稿35-query／7容量能否变为30-query／6容量、主图仍36；先确认实际DP同步批次和捕获选择，不按padding比例承诺收益。
+A3 DP0／DP16各65轮、A5 DP0为59轮；Device为69.435／45.302ms，模块与图外三段分别闭合。开发顺序为vllm-ascend框架调用／元数据复用→既有融合／编译开关→新增或修改单算子。A5已观测IndexerPrologueQw、CompressorV2、KvCompressEpilogV2；A3同精度兼容接口未确认，GMM1＋SwiGLU＋量化已融合。Q／weight两类投影约0.218ms，不再把4次K投影混作QW预算。所有数值为基线，暂无优化后收益。新增近期框架配置试验：原capture sizes补30，验证草稿35-query／7容量能否变为30-query／6容量、主图仍36；先确认实际DP同步批次和捕获选择，不按padding比例承诺收益。 2026-12-03新样本主／草稿72／60 query已对齐，旧35→30图桶建议不适用于新样本，见E43。
 
 [对应资料](../dsv41_a3_a5_decode_c192/report.html)
+
+### E43 12月3日最新P／D：D实际12请求，P包仅dummy
+
+D侧所采16Worker共224个本地step满足实际12请求，主图72／草稿60 query与A5对齐；等权Worker均值Device92.05／45.30ms、主图59.94／30.74ms。P本轮2p2d TP1，所采23次目标调用全部位于dummy路径，暂不发布真实P耗时。A3主Attention KV为BF16，MQ-SMLA与SparseFlashMla为后端／cache ABI差异；历史KV数值及其他工作量边界仍保留。
+
+[对应资料](../dsv41_a3_a5_pd_latest/report.html)

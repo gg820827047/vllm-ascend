@@ -415,7 +415,18 @@ def render_markdown(data):
         "",
         f"更新：{data['date']}。{data['scope']}",
         "",
-        "## D侧192并发重采样：主图实际batch6",
+        "## 12月3日最新P／D：D实际12请求，P仍需真实prefill",
+        "",
+        "[最新P／D报告](../dsv41_a3_a5_pd_latest/report.html)：D侧筛选实际12请求，主图72／草稿60 query已与A5对齐。"
+        "所采16个Worker共224个本地step；各Worker均值等权聚合的Device窗口92.05／45.30ms，主图59.94／30.74ms。"
+        "图外任务与间隙单列，不能全部当作算子差距或可回收收益。旧35→30图桶建议不适用于这轮。",
+        "",
+        "P本轮是2p2d、TP1且参数有变化；所采16个Worker的23次目标调用全部在dummy路径，尚未获得真实长prefill耗时。"
+        "A5按0～19与20～39层拆分，但第20层11791 query，第21层起768。"
+        "A3主Attention KV为BF16，Indexer K另为INT8；A5 MQ-SMLA与A3 SparseFlashMla是后端／cache ABI差异，"
+        "不能当作已证实缺失融合。",
+        "",
+        "## 12月2日历史D侧重采样：主图实际batch6",
         "",
         "[192并发新报告](../dsv41_a3_a5_decode_c192/report.html)：并发192、D侧max_num_seqs=12；"
         "两份新A3主图仍为36 query／6条序列，草稿35 query／7条序列图容量。"
@@ -424,7 +435,7 @@ def render_markdown(data):
         "",
         "本轮A3／A5绝对差额前五：路由专家+7.112ms、投影+6.671ms、Indexer+3.561ms、HC+3.544ms、MoE通信+3.313ms。"
         "[技术明细](../dsv41_a3_a5_decode_c192/details.html)区分既定量化／压缩／拓扑差异与可控实现。"
-        "先在图列表补30验证草稿去padding；再做框架调用／元数据复用和现有融合／编译开关，核内修改放最后。"
+        "该历史样本的补30图桶建议只针对35-query草稿图；最新60-query结果不适用。框架调用／元数据复用、现有融合先于核内修改。"
         "A5融合已观测，但A3同精度兼容性未确认；不将开关或模块差额当作已测收益。",
         "",
         "## 上一轮D侧基线：Device时间闭合与术语解释",
