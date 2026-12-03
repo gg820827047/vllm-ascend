@@ -6,6 +6,7 @@
 - [DeepSeek-V4.1 A3/A5 Prefill 对比](dsv41_a3_a5_prefill/report.html)：实际硬件与拓扑核对、融合算子证据、输入准备、全 EP 卡间对比和 A3 优化路线；[复现说明](dsv41_a3_a5_prefill/README.md) · [离线包](dsv41_a3_a5_prefill.zip)。
 - [12月3日最新 P／D 模型执行对照](dsv41_a3_a5_pd_latest/report.html)：D 侧筛选实际12请求、72／60 query，与 A5 同 batch 比较；P 包仅见 dummy，单列 A5 前后20层、Engram 边界、MQ-SMLA 与 KV 精度证据；[P侧复采与离线验收](dsv41_a3_a5_pd_latest/capture_prefill.html)。
 - [D侧模型执行优化跟踪表](dsv41_a3_a5_pd_latest/optimization_tracking.html)：已填A3基线和A5参考，逐轮记录特性、模块与阶段耗时，自动核对总耗时、单轮和累计收益；支持填写保存及CSV／JSON导出。
+- [MindIE复核D侧性能差距](dsv41_a3_a5_pd_latest/mindie_review.html)：以MindIE profiler复核224个A3和59个A5本地窗口，并交叉读取固定修订知识条目；保留原耗时方向，明确未覆盖时间、条件差异和未实测优化收益。
 - [A3/A5 融合差异简表](dsv41_a3_a5_fusions/index.html)：P／D 共有项去重，单列阶段差异与 Attention 前后处理边界，区分已有接口、精度／格式限制及 A3 已融合事项；[CSV](dsv41_a3_a5_fusions/fusion_comparison.csv)。
 - [Chat Template → AsyncLLM → EngineCore → NPU 代码流程](llm_execution_code_walkthrough/report.html#frontend)：聊天渲染、分词、请求入队、两次跨进程通信与返回路径，衔接原有 Scheduler／Ascend／DeepSeekV4.1 流程图，附固定版本源码。
 - [LLM 服务全局视图与性能任务台账](llm_service_optimization/index.html)：将同步、算子/引擎、快慢卡、切分配置四类工作挂到请求全流程，补充网关排队与 KV 传输观测，含已有证据、35 项子事项、责任角色、预期收益与验收；[任务表 CSV](llm_service_optimization/tasks.csv) · [Markdown 计划](llm_service_optimization/plan.md)。
