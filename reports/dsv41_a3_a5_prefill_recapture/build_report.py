@@ -171,12 +171,80 @@ def module_table(rows, a, b, window, notes=False):
     return table(["模块／时间归属", "A3 DP0 ms", "A5 DP0 ms"] + (["说明"] if notes else []), rendered)
 
 
+def priority_overview(proof):
+    old, latest, a5 = proof["old_a3"], proof["current_a3"]["stats"], proof["a5"]
+    rows = []
+    for label, key, unit in (
+        ("输入／元数据准备的设备任务数", "device_tasks", ""),
+        ("Host准备阶段，含同步等待", "host_prepare_ms", " ms"),
+        ("准备kernel执行时间，重叠去重", "device_kernel_union_ms", " ms"),
+    ):
+        render = (lambda x: str(int(x))) if not unit else (lambda x: f"{x:.2f}")
+        rows.append(
+            [
+                label,
+                render(old[key]) + unit,
+                f"{render(latest[key]['minimum'])}～{render(latest[key]['maximum'])}{unit}",
+                render(a5[key]) + unit,
+            ]
+        )
+    return (
+        "<p><b>两轮共同存在的是准备链路偏重；本轮采到的16个DP都有约1600个准备任务。</b>"
+        "下表旧A3为P.rar的DP4×TP4真实执行，本轮为10_p.tar.gz的DP32×TP1、本节点16个DP；A5为既有DP0。"
+        "Host时间包含等待，kernel并集不含独立HCCL，两行不能相加，也不用于计算同工作量速度比。</p>"
+        + table(["准备阶段指标", "旧A3", "本轮A3各DP范围", "A5 DP0"], rows)
+        + '<p class="small"><a href="details.html#priority-proof">各DP、跨轮证据及当前目录源码</a> · <a href="priority_evidence.json">复算数据</a></p>'
+    )
+
+
+def priority_details(proof):
+    current = proof["current_a3"]
+    rows = [
+        [
+            r["dp"],
+            r["device_tasks"],
+            f"{r['host_prepare_ms']:.2f}",
+            f"{r['device_kernel_union_ms']:.2f}",
+            f"{r['dp_sync_ms']:.2f}",
+            f"{r['prepare_attn_ms']:.2f}",
+        ]
+        for r in current["workers"]
+    ]
+    body = '<section id="priority-proof"><h2>下一步优先事项的跨轮证据</h2>' + priority_overview(proof)
+    body += table(["DP", "准备任务数", "Host准备ms", "准备kernel并集ms", "DP同步调用ms", "prepare_attn调用ms"], rows)
+    body += (
+        f"<p>旧A3的DP同步调用88.34ms、prepare_attn调用116.94ms；本轮分别为101.53～264.57ms、121.86～150.20ms。"
+        f"本节点16个DP同步进入时刻相差{current['same_node_sync_entry_spread_ms']:.2f}ms，退出相差{current['same_node_sync_exit_spread_ms']:.2f}ms。"
+        "这支持存在到达不齐，不能将整个同步调用解释成网络传输时间；另一台P的16个rank未采到，全组最后到达者仍需补证。"
+        "这些调用位于Host准备阶段内，不能再次累加到该阶段。</p>"
+        "<p>两轮A3各42次RepeatInterleave均关联到捕获栈的build_replay_swa_visible_lens：常规metadata构建21次，compact replay构建21次；"
+        "A5准备阶段2次。旧A3该算子驻留和7.469544ms，本轮DP0为8.139983ms，A5为0.026997ms。"
+        "这说明构建路径和次数不同；各组的长度、窗口、缓存和replay坐标是否等价须先核对，不能直接合并成一次。</p>"
+        "<p>旧A3的MegaMoE驻留299.701109ms仅含路由专家及分发／回收，独立共享专家15.344307ms还含TP4相关通信；"
+        "A5的305.171800ms已经包含共享专家。本轮A3仍独立执行共享专家，驻留和10.59～16.45ms。"
+        "这些驻留和不能直接相加当作MoE墙钟，不能据299.70&lt;305.17判旧A3完整MoE更快。</p>"
+        "<p>40层之前的表格区间是首个关联Device任务到layer0首个HcPre。A3 DP0首任务在Runner入口后1.39ms，A5在308.75ms；"
+        "两边layer0分别在446.85ms和309.69ms开始。因此445.45／0.94ms只解释各自时间轴，不能直接当作完整准备阶段的耗时差。"
+        "A5有些准备任务与模型层执行重叠，上表按提交调用栈归属，而非只截取layer0之前的设备任务。</p>"
+        "<details><summary>当前指定目录的共享专家融合入口</summary><p>核对目录为/home/gengc/code/open_source/vllm/。"
+        "入口限制W4A8MXFP，并检查MegaMoE、硬件能力与共享接口；A3 W8A8不能通过强开现有分支获得融合。"
+        "该目录的dsa_v41.py未找到采集栈中的build_replay_swa_visible_lens；落地元数据改动前须核对采集版本与当前实现的对应关系。</p>"
+    )
+    for source in proof["current_sources"]:
+        body += f"<p><code>{esc(source['repo'])}/{esc(source['path'])}</code> · 当前HEAD {source['revision'][:12]} · 文件SHA256 {source['file_sha256']}</p><pre>{esc(source['snippet'])}</pre>"
+    return (
+        body
+        + "<p>这些源码快照来自当前目录，不冒充采集镜像的精确SHA。原始调用栈与统计文件的SHA保存在priority_evidence.json。</p></details></section>"
+    )
+
+
 def main():
     data = json.loads((HERE / "analysis.json").read_text())
+    priorities = json.loads((HERE / "priority_evidence.json").read_text())
     a, b = data["a3"][0], data["a5"]
     sources = source_evidence()
     ref = lambda name, label: f'<a href="details.html#src-{name}">{label}</a>'
-    body = '<div class="small">DeepSeek V4.1 · P侧复采 · 10_p.tar.gz · 2026-12-03</div><h1>A3 P侧：已采到真实 prefill，当前重点在 MegaMoE</h1>'
+    body = '<div class="small">DeepSeek V4.1 · P侧复采 · 10_p.tar.gz · 更新2026-12-04</div><h1>A3 P侧：准备链路与MegaMoE分开推进</h1>'
     body += "<p><b>16个 DP 各采到1次完整真实执行，其后各4次为 dummy；这次可以核对真实执行路径和模块分布。</b>前段 query 只有1792～2816，与 A5 的11791仍不一致，不能据此给出同工作量性能比或预计优化收益。</p>"
     body += '<nav><a href="#time">整体与前后20层</a><a href="#modules">模块对照</a><a href="#findings">新确认事项</a><a href="#next">下一步</a><a href="details.html">详细证据</a><a href="../dsv41_a3_a5_pd_latest/report.html#decode">D侧报告</a><a href="../dsv41_a3_a5_fusions/index.html#deepinfer">DeepInfer迁移候选</a></nav>'
     body += f'<div class="cards"><div class="card">完整真实40层<b>16次</b><span class="small">每个 DP 一次；不是16轮独立重复实验</span></div><div class="card">DP0 主模型40层<b>{a["windows"]["target_layers"]["wall_ms"]:.2f} ms</b><span class="small">已有 A5：{b["windows"]["target_layers"]["wall_ms"]:.2f} ms，工作量未对齐</span></div><div class="card">DP0 MegaMoE 驻留<b>{a["windows"]["target_layers"]["ms"]["MoE-Fused"]:.2f} ms</b><span class="small">约占40层窗口71.6%；包含发送、专家计算与回收</span></div></div>'
@@ -279,28 +347,36 @@ def main():
         + ref("kv", "KV格式")
         + ' · <a href="task_proofs.csv">实际任务shape／dtype证据</a></p></section>'
     )
-    body += '<section id="next"><h2>下一步按这个顺序推进</h2>'
+    body += '<section id="next"><h2>下一步优先事项</h2>'
+    body += priority_overview(priorities)
+    body += "<p><b>共同前置：</b>充分暖机后，用无profiler与轻量打点对照验证准备阶段耗时；保存相同缓存状态、实际query、专家负载与生效配置。没有优化后的性能结果，不预估可回收毫秒数。</p>"
     body += table(
-        ["顺序", "具体做什么", "验收点"],
+        ["优先级／现有台账", "现在做什么；查实后改什么", "交付与验收"],
         [
             [
-                "1 · 框架／通信归因",
-                "先完成同拓扑请求暖机，再采多轮真实prefill；保留MegaMoE并补齐两个P节点，标识同轮MoE顺序、有效token及expert接收量，区分晚到等待与计算。",
-                "确认AICPU通道初始化已退出稳态窗口，再解释685.55ms里哪些受全组到达／负载控制；本包不足以确定框架改动点或收益。",
+                'P0 · DP同步定位<br><a href="../llm_service_optimization/index.html#task-A04">A04／C03</a>',
+                "两台P按同一轮记录32个DP进入／退出同步及同步前各阶段；找最后到达者。先消除慢rank上查实的重复准备、逐步初始化或阻塞，保留EP所需collective。",
+                "交付全组到达图与晚到来源；以首层开始和完整step墙钟改善验收，不把同步调用总时长当作收益。",
             ],
             [
-                "2 · 现有融合接入",
-                "逐项核对A3 W8A8共享专家融合、Indexer前处理和压缩写回的已安装算子接口；存在兼容实现时再接入vllm-ascend，缺失接口再形成融合需求。",
-                "保持W8A8与BF16 KV；分别做正确性＋同query的单因素回归，不将A5格式移植当作开关优化。",
+                'P1 · 优先框架改动候选<br><a href="../llm_service_optimization/index.html#task-A05">A05／B03</a>',
+                "核对常规metadata与compact replay各21次visible_lens构建的输入。对同step等价组复用派生数组和buffer，只更新有效范围；消除查实的重复RepeatInterleave／Index／Check提交。先对齐采集版本与当前目录对应实现。",
+                "交付等价组清单与小范围patch；核对metadata数值、任务数、分配数、准备关键路径及端到端A/B；覆盖prefix命中、chunk、dummy与抢占恢复。",
             ],
             [
-                "3 · 算子实现",
-                "完成上面的归因后，再以真实shape／专家token分布做QLI、Attention、MoE单算子测试，决定内核改写。",
+                'P1 · 共享专家融合支持核对<br><a href="../llm_service_optimization/index.html#task-B11">B11</a>',
+                "先确认A3 W8A8的CANN共享权重／scale接口和布局支持。当前入口要求W4A8MXFP及硬件能力，不能直接开开关。支持时接入vllm-ascend；不支持则交付具体接口扩展需求。",
+                "核对共享结果合并、精度、图模式与通信顺序；以完整MoE关键路径和同配置端到端A/B验收，不把独立共享专家耗时全部当作收益。",
+            ],
+            [
+                "P2 · 算子实现",
+                "上述框架复用和兼容融合验证后，再用真实shape／专家token分布构造单算子测试，决定内核改写。",
                 "只为独立复现的瓶颈立项；硬件、量化与工作量差额不计入实现收益。",
             ],
         ],
     )
-    body += "<p>下一次用于长 chunk 的对照需覆盖多轮真实大 query：开启profiling后再发持续新请求，并核对前缀缓存／外部KV命中及scheduler实际token数。本包虽包含真实prefill，仍不能证明捕获了128k请求的完整长chunk过程；1792～2816较小的具体原因，仅凭shape无法区分。</p></section>"
+    body += '<details id="mega-next" open><summary>本轮新增放大项：MegaMoE，单列定位，不当作跨轮共同慢点</summary><p>旧A3为EP16、MegaMoE约299.70ms，A5为EP8、约305.17ms且已含共享专家；本轮跨两台P的EP32为570.71～730.37ms。EP规模和跨节点拓扑会改变通信、负载与等待，但尚未证实主要差额就是通信未被计算掩盖。</p><p><b>P0 · B05：</b>补齐32个EP rank、同轮同层的有效／接收token和专家负载，拆Dispatch／Combine暴露通信、专家计算及等待；内部阶段不可见时使用算子诊断或可控路由微基准。交付框架到达／路由问题、通信重叠问题或内核问题的归因，再决定实施点。</p></details>'
+    body += "<p>本包有prefix-cache replay的执行证据，属于缓存复用后的尾部prefill／重算，不能当作完整无缓存128k长chunk。用于长chunk的下一轮需排除本地prefix及Store外部缓存命中、保留P→D交接，并核对实际调度token数。DP0可确认8条请求合计2048 query，不能仅凭shape认定每条都为256；逐请求长度须读取边界值。</p></section>"
     body += '<p class="small"><a href="worker_summary.csv">16个DP汇总CSV</a> · <a href="modules.csv">40层模块CSV</a> · <a href="analysis.json">全部派生数据</a> · <a href="mindie_check.json">MindIE独立窗口核对</a></p>'
     (HERE / "report.html").write_text(page("A3 P侧复采：真实Prefill与模块耗时", body))
 
@@ -351,6 +427,7 @@ def main():
         + "</p></section>"
     )
     detail += "<section><h2>Engram查表与层内计算分别计时</h2><p>DP0的两次_engram_host_uva_gather_dequant_kernel总并集0.806356ms，与本窗口其他Device任务并集的交集为0；最后一次查表比layer0首个HcPre早0.306286ms结束。其余15个DP同样没有重叠。因而本批样本不能声称“查表已被掩盖”。这只检查当前关联任务，没有用跨rank活动推断本rank依赖被隐藏。</p><p>这两次查表以外，DP0在40层窗口内还有11.179944ms独占Engram计算。A5所选P执行未出现Engram计算或查表，不将A3有而A5未执行的功能算作同功能差额。</p></section>"
+    detail += priority_details(priorities)
     detail += "<section><h2>固定参考源码</h2><p>以下是固定参考SHA，解释调用职责和接口约束；两边采集镜像的精确SHA未提供，不能将参考SHA冒充采集版本。实际是否执行某路径，以任务和捕获的调用栈为准。</p>"
     for s in sources:
         url = f"https://github.com/gg820827047/vllm-ascend/blob/{s['sha']}/{s['path']}#L{s['start']}-L{s['end']}"

@@ -415,13 +415,16 @@ def render_markdown(data):
         "",
         f"更新：{data['date']}。{data['scope']}",
         "",
-        "## 12月3日最新P／D：D实际12请求，P仍需真实prefill",
+        "## 最新P／D D实际12请求 P已采到真实尾部prefill",
         "",
         "[最新P／D报告](../dsv41_a3_a5_pd_latest/report.html)：D侧筛选实际12请求，主图72／草稿60 query已与A5对齐。"
         "所采16个Worker共224个本地step；各Worker均值等权聚合的Device窗口92.05／45.30ms，主图59.94／30.74ms。"
         "图外任务与间隙单列，不能全部当作算子差距或可回收收益。旧35→30图桶建议不适用于这轮。",
         "",
-        "P本轮是2p2d、TP1且参数有变化；所采16个Worker的23次目标调用全部在dummy路径，尚未获得真实长prefill耗时。"
+        "P侧后续10_p.tar.gz已采到16个DP各1次真实40层执行，其后各4次dummy。"
+        "DP0主模型957.50ms、MegaMoE驻留685.55ms；前段1792～2816 query且有prefix-cache replay，"
+        "仍不是完整无缓存128k长chunk。"
+        "此前23次纯dummy包保留为独立历史采集。"
         "A5按0～19与20～39层拆分，但第20层11791 query，第21层起768。"
         "A3主Attention KV为BF16，Indexer K另为INT8；A5 MQ-SMLA与A3 SparseFlashMla是后端／cache ABI差异，"
         "不能当作已证实缺失融合。",
@@ -450,17 +453,23 @@ def render_markdown(data):
         "可先做Indexer前处理、KV写回、草稿头小算子融合的适配预研；其余先定位原因。"
         "每项写明动作、产出和实现前提，不以假设百分比估收益。暂无优化后收益实测。",
         "",
-        "## 既有P侧事项：Device对照与验证",
+        "## P侧下一步优先事项",
         "",
-        "全局简版见 [执行位置、成本与任务](../dsv41_a3_a5_prefill/stage_brief.html)，"
-        "实现证据见 [Device模块与源码对照](../dsv41_a3_a5_prefill/device_module_comparison/report.html)。",
+        "[P侧优先事项简表](../dsv41_a3_a5_prefill_recapture/report.html#next)与"
+        "[16个DP及跨轮证据](../dsv41_a3_a5_prefill_recapture/details.html#priority-proof)。"
+        "两轮均约1600个准备任务；Host准备旧219.61ms、本轮355.47～492.54ms，A5为44.16ms，包含同步等待。",
         "",
-        "- P0 / G04：待采集A3 2P2D、P侧32DP×TP1、128k输入profiling；部署/压测负责采集，性能分析负责复表。",
-        "- P1 / B03：Device-Metadata窗口/索引复用与融合，先核对等价组；Host耗时对照暂缓。",
-        "- P1 / B11：共享专家融合进MegaMoE，先核对A3 INT8/CANN支持；与B08共享专家多流独立。",
+        "- P0 / A04、C03：补齐32DP同轮到达，定位慢rank；消除查实的重复准备、逐步初始化或阻塞，保留必要collective。",
+        "- P1 / A05、B03：优先框架复用。核对两套metadata各21次构建的等价组，复用派生数组和buffer，只更新有效范围；"
+        "用数值、任务数与端到端A/B验收。",
+        "- P1 / B11：核对A3 W8A8共享专家接口；当前入口限制W4A8MXFP及硬件能力，不能直接开开关。"
+        "支持时接入框架，不支持则形成接口扩展需求。",
+        "- P0 / B05：本轮EP32 MegaMoE放大单列。旧A3约299.70ms不含共享专家，A5约305.17ms已含共享专家；"
+        "本轮570.71～730.37ms需拆通信、计算和等待，不能先断言通信未掩盖。",
         "",
-        "采集与接口核对可并行；128k和TP1不保证逐step query/历史KV、实际EP和专家负载相同。"
-        "A5旧样本未强制均衡，不可比行只保留实现差异；当前无新增性能收益实测。个人责任待认领。",
+        "G04继续补全EP组与多轮稳定长query；先用无profiler／轻量打点对照验证准备长耗时。"
+        "准备kernel并集旧20.37ms、本轮18.62～23.86ms、A5为7.72ms，不含独立HCCL，不与Host相加。"
+        "128k和TP1不保证query、KV历史及专家负载相同；暂无优化收益实测，单算子实现修改后置。个人责任待认领。",
         "",
         "## 全局位置、四类主线与边界观测",
         "",

@@ -84,6 +84,25 @@ def main():
     tool = json.loads((HERE / "mindie_check.json").read_text())
     assert abs(tool["window_duration_ms"] - a["windows"]["full"]["wall_ms"]) < 1e-6
     assert abs(tool["uncovered_ms"] - a["windows"]["full"]["ms"]["Task gap"]) < 1e-6
+    priorities = json.loads((HERE / "priority_evidence.json").read_text())
+    workers = priorities["current_a3"]["workers"]
+    assert [r["dp"] for r in workers] == list(range(16))
+    assert (
+        priorities["provenance"]["current_analysis_sha256"]
+        == hashlib.sha256((HERE / "analysis.json").read_bytes()).hexdigest()
+    )
+    prior_path = HERE.parent / "dsv41_a3_a5_prefill/device_module_comparison/analysis.json.gz"
+    assert priorities["provenance"]["prior_ledger_sha256"] == hashlib.sha256(prior_path.read_bytes()).hexdigest()
+    for key, stats in priorities["current_a3"]["stats"].items():
+        values = [r[key] for r in workers]
+        assert abs(min(values) - stats["minimum"]) < 1e-9
+        assert abs(max(values) - stats["maximum"]) < 1e-9
+        assert abs(sum(values) / len(values) - stats["mean"]) < 1e-9
+    assert all(
+        r["replay_visible_lens_calls"] == 42 and r["repeat_normal_metadata"] == r["repeat_compact_replay"] == 21
+        for r in workers
+    )
+    assert "QuantType.W4A8MXFP" in priorities["current_sources"][0]["snippet"]
     pages = {}
     for name in ("report.html", "details.html"):
         parsed = Links()
@@ -104,6 +123,11 @@ def main():
                 gzip.decompress((args.raw / "analysis_cache" / f"dp{r['dp']}_contexts.json.gz").read_bytes())
             )
             ts = payload["tasks"]
+            p = next(p for p in payload["evidence"]["phases"] if p["id"] == "worker_prepare")
+            priority_row = workers[r["dp"]]
+            assert priority_row["device_tasks"] == p["device"]["count"]
+            assert priority_row["host_prepare_ms"] == p["host_wall_ms"]
+            assert priority_row["device_kernel_union_ms"] == p["device"]["kernel_union_ms"]
             assert len(ts) == r["linked_tasks"]
             assert sum(t["phase"] == "target_layers" and t["type"] == "HcPre" for t in ts) == 80
             assert sum(t["phase"] == "target_layers" and t["type"] in {"HcPost", "MhcPost"} for t in ts) == 80
@@ -127,6 +151,8 @@ def main():
         dummy_excluded=64,
         independent_tool_window_match=True,
         raw_cache_verified=args.raw is not None,
+        priority_workers_verified=len(workers),
+        cross_capture_source_hashes="PASS",
         html_links="PASS",
     )
     (HERE / "validation.json").write_text(json.dumps(result, indent=2) + "\n")

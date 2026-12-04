@@ -7,6 +7,8 @@
 - [tasks.json](tasks.json)：阶段、证据、已有工作与任务的维护源。
 - [validation.json](validation.json)：文档与浏览器交互检查结果。
 
+2026-12-04将[P侧跨轮共性与下一步优先事项](../dsv41_a3_a5_prefill_recapture/report.html#next)回写现有A04/A05/A06/B03/B05/B11/C03/G04：优先定位DP晚到与框架metadata复用，共享专家先核对A3 W8A8接口；本轮EP32 MegaMoE放大单列。附16DP范围、调用边界及当前目录源码，尚无优化收益实测。
+
 2026-11-25新增[128k / 64并发准入诊断](index.html#scheduler-nov25)，归档四个DP的日志字段、两份token预算、约0.8秒的计算口径与`running=2`尾块拼批例子；补齐[MRV2与DSpark的token时序](index.html#mechanism-prefill-decode-dspark)、[P/D交接和客户端TTFT](index.html#mechanism-pd-ttft-handoff)。[选定日志字段与实验计划](scheduler_admission_evidence.json)明确全文日志缺失、128k精确口径及Runner核对边界；两组实验分别验证并发和token预算，不把降低负载或提前准入当成端到端优化收益。
 
 “网关排队 / KV传输”专题：F01/F02初始优先级为P2，分别挂到S0/S1与S5/S6。HTML和Markdown均列出四类观测边界：网关/API排队、引擎等待、P/D KV交接、Store读写；注明worker profiling能看到的范围、需要补采的数据和计时口径。当前共42项任务。
