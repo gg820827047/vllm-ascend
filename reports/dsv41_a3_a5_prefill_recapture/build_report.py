@@ -178,7 +178,7 @@ def main():
     ref = lambda name, label: f'<a href="details.html#src-{name}">{label}</a>'
     body = '<div class="small">DeepSeek V4.1 · P侧复采 · 10_p.tar.gz · 2026-12-03</div><h1>A3 P侧：已采到真实 prefill，当前重点在 MegaMoE</h1>'
     body += "<p><b>16个 DP 各采到1次完整真实执行，其后各4次为 dummy；这次可以核对真实执行路径和模块分布。</b>前段 query 只有1792～2816，与 A5 的11791仍不一致，不能据此给出同工作量性能比或预计优化收益。</p>"
-    body += '<nav><a href="#time">整体与前后20层</a><a href="#modules">模块对照</a><a href="#findings">新确认事项</a><a href="#next">下一步</a><a href="details.html">详细证据</a><a href="../dsv41_a3_a5_pd_latest/report.html#decode">D侧报告</a></nav>'
+    body += '<nav><a href="#time">整体与前后20层</a><a href="#modules">模块对照</a><a href="#findings">新确认事项</a><a href="#next">下一步</a><a href="details.html">详细证据</a><a href="../dsv41_a3_a5_pd_latest/report.html#decode">D侧报告</a><a href="../dsv41_a3_a5_fusions/index.html#deepinfer">DeepInfer迁移候选</a></nav>'
     body += f'<div class="cards"><div class="card">完整真实40层<b>16次</b><span class="small">每个 DP 一次；不是16轮独立重复实验</span></div><div class="card">DP0 主模型40层<b>{a["windows"]["target_layers"]["wall_ms"]:.2f} ms</b><span class="small">已有 A5：{b["windows"]["target_layers"]["wall_ms"]:.2f} ms，工作量未对齐</span></div><div class="card">DP0 MegaMoE 驻留<b>{a["windows"]["target_layers"]["ms"]["MoE-Fused"]:.2f} ms</b><span class="small">约占40层窗口71.6%；包含发送、专家计算与回收</span></div></div>'
     body += '<section id="time"><h2>整体与前后20层</h2><p class="small">主表固定使用两边已有的 DP0；A3 的全部16个 DP 已核对，40层窗口为949.60～979.45ms。仅采到 EP32 中本节点的16个 ranks，不能定位全组最慢 rank。</p>'
     phase_keys = [
