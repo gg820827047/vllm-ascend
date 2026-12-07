@@ -228,7 +228,8 @@ def priority_details(proof):
         "A5有些准备任务与模型层执行重叠，上表按提交调用栈归属，而非只截取layer0之前的设备任务。</p>"
         "<details><summary>当前指定目录的共享专家融合入口</summary><p>核对目录为/home/gengc/code/open_source/vllm/。"
         "入口限制W4A8MXFP，并检查MegaMoE、硬件能力与共享接口；A3 W8A8不能通过强开现有分支获得融合。"
-        "该目录的dsa_v41.py未找到采集栈中的build_replay_swa_visible_lens；落地元数据改动前须核对采集版本与当前实现的对应关系。</p>"
+        "以下为12月4日的目录快照，当时dsa_v41.py未找到采集栈中的build_replay_swa_visible_lens；"
+        '12月7日已进一步核对release／RFC，版本结论见<a href="#progress-proof">最新进展</a>。不是维测新增了该helper。</p>'
     )
     for source in proof["current_sources"]:
         body += f"<p><code>{esc(source['repo'])}/{esc(source['path'])}</code> · 当前HEAD {source['revision'][:12]} · 文件SHA256 {source['file_sha256']}</p><pre>{esc(source['snippet'])}</pre>"
@@ -238,15 +239,71 @@ def priority_details(proof):
     )
 
 
+def progress_details(progress):
+    body = '<section id="progress-proof"><h2>12月7日：版本核对与小步实施依据</h2>'
+    body += f"<p>{esc(progress['status'])}</p><p>{esc(progress['version_note'])}</p>"
+    body += table(
+        ["分支快照", "固定SHA／源码", "同batch可见长度复用", "单次helper仍有repeat_interleave"],
+        [
+            [
+                esc(r["label"]),
+                f'<a href="{esc(r["source_url"])}">{r["sha"][:12]}</a>',
+                "已有" if r["batch_visibility_cache"] else "缺少",
+                "是" if r["helper_still_uses_repeat_interleave"] else "否",
+            ]
+            for r in progress["versions"]
+        ],
+    )
+    body += (
+        '<p><a href="https://github.com/vllm-project/vllm-ascend/pull/22194">#22194</a>已进入0.32，'
+        '<a href="https://github.com/vllm-project/vllm-ascend/pull/24094">#24094</a>将对应release改动带入当前RFC。'
+        '回移以release适配为起点，先核对依赖；不要整包移植<a href="https://github.com/vllm-project/vllm-ascend/pull/20508">#20508</a>中的A5专用planner／packed-cache接口。'
+        "通用batch缓存与CPU视图复用可作用于A3；A5的producer／stream路径有硬件与cache格式条件，不能据此承诺A3异步规划收益。</p>"
+        '<p><a href="https://github.com/vllm-project/vllm-ascend/pull/24260">#24260</a>截至本次核对仍未合入。'
+        "它减少单次构建中的高级索引，与跨组复用分开验证；已有CPU等价性验证不能代替A3 NPU正确性与性能。"
+        '<a href="https://github.com/vllm-project/vllm-ascend/pull/19286">#19286尾部图执行</a>属于另一个更大范围的候选，暂不与前两项混测。</p>'
+    )
+    audit = progress["dp_entry_audit"]
+    body += table(
+        ["本节点同步到达差的拆解", "ms"],
+        [
+            ["DP15相对DP6的Runner入口差", f"{audit['worker_entry_difference_ms']:.5f}"],
+            ["两者Runner入口至同步前的耗时差", f"{audit['local_pre_sync_difference_ms']:.5f}"],
+            ["两者同步到达差（上两项之和）", f"{audit['arrival_difference_ms']:.5f}"],
+            ["本机16DP同步退出时刻离散", f"{audit['exit_spread_ms']:.5f}"],
+        ],
+    )
+    body += (
+        "<p>本轮顺序：请求状态更新 → DP同步 → 输入准备 → Attention／replay metadata → 40层。"
+        "metadata位于同步之后，不能解释同一轮同步前的晚到；优化它可能改善本轮后续或后续轮次，须用时间线验证。"
+        "Runner入口差也尚未分成EngineCore下发、RPC排队与CPU调度，另一台P未采，仍不确定全组最后到达者。</p>"
+        f"<p>{esc(progress['historical_diagnostics'])}</p>"
+        "<details><summary>固定版本源码片段与验证计划</summary>"
+    )
+    runner = progress["runner_source"]
+    body += f'<h3>Core调用顺序</h3><p>{esc(runner["note"])} <a href="{esc(runner["source_url"])}">{runner["sha"][:12]} · GPUModelRunner.execute_model</a></p>'
+    body += "".join(f"<pre>{esc(snippet)}</pre>" for snippet in runner["snippets"])
+    for version in progress["versions"]:
+        body += f"<h3>{esc(version['label'])}</h3><p>{esc(version['source_path'])} · 文件SHA256 {version['source_sha256']}</p><pre>{esc(version['snippet'])}</pre>"
+    for plan in progress["plans"]:
+        body += f"<h3>{esc(plan['label'])}：{esc(plan['title'])}</h3><p>{esc(plan['action'])}</p><p>验收：{esc(plan['validation'])}</p><p>状态：{esc(plan['status'])}</p>"
+    body += '</details><p><a href="progress_20261207.json">完整版本快照、PR状态与计划JSON</a> · <a href="report.html#next">返回计划简表</a></p></section>'
+    return body
+
+
 def main():
     data = json.loads((HERE / "analysis.json").read_text())
     priorities = json.loads((HERE / "priority_evidence.json").read_text())
+    progress = json.loads((HERE / "progress_20261207.json").read_text())
     a, b = data["a3"][0], data["a5"]
     sources = source_evidence()
     ref = lambda name, label: f'<a href="details.html#src-{name}">{label}</a>'
-    body = '<div class="small">DeepSeek V4.1 · P侧复采 · 10_p.tar.gz · 更新2026-12-04</div><h1>A3 P侧：准备链路与MegaMoE分开推进</h1>'
+    body = '<div class="small">DeepSeek V4.1 · P侧复采 · 10_p.tar.gz · 更新2026-12-07</div><h1>A3 P侧进展与小步优化计划</h1>'
     body += "<p><b>16个 DP 各采到1次完整真实执行，其后各4次为 dummy；这次可以核对真实执行路径和模块分布。</b>前段 query 只有1792～2816，与 A5 的11791仍不一致，不能据此给出同工作量性能比或预计优化收益。</p>"
-    body += '<nav><a href="#time">整体与前后20层</a><a href="#modules">模块对照</a><a href="#findings">新确认事项</a><a href="#next">下一步</a><a href="details.html">详细证据</a><a href="../dsv41_a3_a5_pd_latest/report.html#decode">D侧报告</a><a href="../dsv41_a3_a5_fusions/index.html#deepinfer">DeepInfer迁移候选</a></nav>'
+    body += '<nav><a href="#progress">最新进展</a><a href="#next">优化点与计划</a><a href="#time">整体与前后20层</a><a href="#modules">模块对照</a><a href="#findings">采集结论</a><a href="details.html">详细证据</a><a href="../dsv41_a3_a5_pd_latest/report.html#decode">D侧报告</a><a href="../dsv41_a3_a5_fusions/index.html#deepinfer">DeepInfer迁移候选</a></nav>'
+    body += '<section id="progress"><h2>最新进展</h2><ul>'
+    body += "".join(f"<li>{esc(fact)}</li>" for fact in progress["findings"])
+    body += '</ul><p><b>本次新增的是代码与版本核对，性能基线未变，尚无优化后收益。</b>先做两个有现成方案的小改动，DP晚到与MegaMoE放大并行定位。<a href="details.html#progress-proof">版本、源码与PR依据</a></p></section>'
     body += f'<div class="cards"><div class="card">完整真实40层<b>16次</b><span class="small">每个 DP 一次；不是16轮独立重复实验</span></div><div class="card">DP0 主模型40层<b>{a["windows"]["target_layers"]["wall_ms"]:.2f} ms</b><span class="small">已有 A5：{b["windows"]["target_layers"]["wall_ms"]:.2f} ms，工作量未对齐</span></div><div class="card">DP0 MegaMoE 驻留<b>{a["windows"]["target_layers"]["ms"]["MoE-Fused"]:.2f} ms</b><span class="small">约占40层窗口71.6%；包含发送、专家计算与回收</span></div></div>'
     body += '<section id="time"><h2>整体与前后20层</h2><p class="small">主表固定使用两边已有的 DP0；A3 的全部16个 DP 已核对，40层窗口为949.60～979.45ms。仅采到 EP32 中本节点的16个 ranks，不能定位全组最慢 rank。</p>'
     phase_keys = [
@@ -347,38 +404,40 @@ def main():
         + ref("kv", "KV格式")
         + ' · <a href="task_proofs.csv">实际任务shape／dtype证据</a></p></section>'
     )
-    body += '<section id="next"><h2>下一步优先事项</h2>'
-    body += priority_overview(priorities)
-    body += "<p><b>共同前置：</b>充分暖机后，用无profiler与轻量打点对照验证准备阶段耗时；保存相同缓存状态、实际query、专家负载与生效配置。没有优化后的性能结果，不预估可回收毫秒数。</p>"
+    body += '<section id="next"><h2>下一步：两个小改动，两个并行定位项</h2>'
+    body += "<p>顺序按已有方案的确定性、改动范围和验证成本安排；不是按A3／A5绝对差额推算收益。前两项主要作用于缓存命中／replay路径。</p>"
     body += table(
-        ["优先级／现有台账", "现在做什么；查实后改什么", "交付与验收"],
+        ["顺序／位置", "具体动作", "计划与完成标准"],
         [
             [
-                'P0 · DP同步定位<br><a href="../llm_service_optimization/index.html#task-A04">A04／C03</a>',
-                "两台P按同一轮记录32个DP进入／退出同步及同步前各阶段；找最后到达者。先消除慢rank上查实的重复准备、逐步初始化或阻塞，保留EP所需collective。",
-                "交付全组到达图与晚到来源；以首层开始和完整step墙钟改善验收，不把同步调用总时长当作收益。",
+                '先做 · 元数据准备<br><a href="../llm_service_optimization/index.html#task-A05">A05</a>',
+                '接入已有replay元数据复用：旧0.32／旧RFC以<a href="https://github.com/vllm-project/vllm-ascend/pull/22194">#22194</a>为回移候选；当前RFC已包含，只核对是否命中。复用同batch可见长度和CPU query／seq视图，无需新增融合算子。',
+                "①确认运行SHA与缺失项；②最小回移并做数值／生命周期回归；③同配置A/B，交付实际构建次数、准备时间和完整step变化。上游已合入，A3收益待测。",
             ],
             [
-                'P1 · 优先框架改动候选<br><a href="../llm_service_optimization/index.html#task-A05">A05／B03</a>',
-                "核对常规metadata与compact replay各21次visible_lens构建的输入。对同step等价组复用派生数组和buffer，只更新有效范围；消除查实的重复RepeatInterleave／Index／Check提交。先对齐采集版本与当前目录对应实现。",
-                "交付等价组清单与小范围patch；核对metadata数值、任务数、分配数、准备关键路径及端到端A/B；覆盖prefix命中、chunk、dummy与抢占恢复。",
+                '随后 · 单次索引构建<br><a href="../llm_service_optimization/index.html#task-B03">B03</a>',
+                '在复用生效后评估<a href="https://github.com/vllm-project/vllm-ascend/pull/24260">#24260</a>：先按请求算基值，再展开到token，减少四次高级索引。属于框架张量计算改写，不改Attention／MoE内核。',
+                "①先取得复用后的新基线；②覆盖变长、空请求、replay floor及整数dtype；③做A3 NPU输出回归，再核对Index／Check任务数和完整step。PR尚未合入，硬件收益待验证。",
             ],
             [
-                'P1 · 共享专家融合支持核对<br><a href="../llm_service_optimization/index.html#task-B11">B11</a>',
-                "先确认A3 W8A8的CANN共享权重／scale接口和布局支持。当前入口要求W4A8MXFP及硬件能力，不能直接开开关。支持时接入vllm-ascend；不支持则交付具体接口扩展需求。",
-                "核对共享结果合并、精度、图模式与通信顺序；以完整MoE关键路径和同配置端到端A/B验收，不把独立共享专家耗时全部当作收益。",
+                '并行定位 · DP晚到<br><a href="../llm_service_optimization/index.html#task-A04">A04／C03</a>',
+                "本机同步到达差163.13ms，其中141.26ms已出现在Runner入口差。补EngineCore调度完成→RPC发送／接收→Runner入口→状态更新完成→同步前后打点，先定位入口前的延迟。",
+                "两台P按同一collective轮次交付32DP时间线及全组最后到达者；不新增NPU同步／barrier。查实后才改下发、排队或本地处理。定位本身不计优化收益。",
             ],
             [
-                "P2 · 算子实现",
-                "上述框架复用和兼容融合验证后，再用真实shape／专家token分布构造单算子测试，决定内核改写。",
-                "只为独立复现的瓶颈立项；硬件、量化与工作量差额不计入实现收益。",
+                '并行定位 · 层内MegaMoE<br><a href="../llm_service_optimization/index.html#task-B05">B05</a>',
+                "暖机后补齐EP32同轮同层的有效／接收token、专家负载与阶段时间，拆Dispatch、专家计算、Combine和等待；通信掩盖不足仍待证实。",
+                "交付框架到达、负载、通信或计算的归因，再明确改哪段代码。共享专家先核对A3 W8A8接口；当前W4A8MXFP分支不能直接强开。算子内实现修改后置。",
             ],
         ],
     )
-    body += '<details id="mega-next" open><summary>本轮新增放大项：MegaMoE，单列定位，不当作跨轮共同慢点</summary><p>旧A3为EP16、MegaMoE约299.70ms，A5为EP8、约305.17ms且已含共享专家；本轮跨两台P的EP32为570.71～730.37ms。EP规模和跨节点拓扑会改变通信、负载与等待，但尚未证实主要差额就是通信未被计算掩盖。</p><p><b>P0 · B05：</b>补齐32个EP rank、同轮同层的有效／接收token和专家负载，拆Dispatch／Combine暴露通信、专家计算及等待；内部阶段不可见时使用算子诊断或可控路由微基准。交付框架到达／路由问题、通信重叠问题或内核问题的归因，再决定实施点。</p></details>'
+    body += "<details><summary>统一实验顺序、暂缓项与收益口径</summary><ol>"
+    body += "".join(f"<li>{esc(step)}</li>" for step in progress["experiment_steps"])
+    body += f"</ol><p>{esc(progress['deferred'])}</p><p>{esc(progress['limits'])}</p><p>交付表固定列：基线、仅复用、复用＋索引精简；每列记录准备Host／Device时间、40层与完整step、TTFT／吞吐、正确性和重复运行波动。收益只登记A3同配置A/B的实测差。</p></details>"
+    body += '<details id="mega-next"><summary>本轮新增放大项：MegaMoE，单列定位，不当作跨轮共同慢点</summary><p>旧A3为EP16、MegaMoE约299.70ms，A5为EP8、约305.17ms且已含共享专家；本轮跨两台P的EP32为570.71～730.37ms。EP规模和跨节点拓扑会改变通信、负载与等待，但尚未证实主要差额就是通信未被计算掩盖。</p><p><b>P0 · B05：</b>补齐32个EP rank、同轮同层的有效／接收token和专家负载，拆Dispatch／Combine暴露通信、专家计算及等待；内部阶段不可见时使用算子诊断或可控路由微基准。交付框架到达／路由问题、通信重叠问题或内核问题的归因，再决定实施点。</p></details>'
     body += "<p>本包有prefix-cache replay的执行证据，属于缓存复用后的尾部prefill／重算，不能当作完整无缓存128k长chunk。用于长chunk的下一轮需排除本地prefix及Store外部缓存命中、保留P→D交接，并核对实际调度token数。DP0可确认8条请求合计2048 query，不能仅凭shape认定每条都为256；逐请求长度须读取边界值。</p></section>"
     body += '<p class="small"><a href="worker_summary.csv">16个DP汇总CSV</a> · <a href="modules.csv">40层模块CSV</a> · <a href="analysis.json">全部派生数据</a> · <a href="mindie_check.json">MindIE独立窗口核对</a></p>'
-    (HERE / "report.html").write_text(page("A3 P侧复采：真实Prefill与模块耗时", body))
+    (HERE / "report.html").write_text(page("A3 P侧进展与小步优化计划", body))
 
     detail = '<h1>P侧复采：证据与边界</h1><nav><a href="report.html">返回简表</a><a href="worker_summary.csv">DP汇总</a><a href="task_proofs.csv">任务锚点</a><a href="sources.json">源码快照</a></nav>'
     detail += (
@@ -427,6 +486,7 @@ def main():
         + "</p></section>"
     )
     detail += "<section><h2>Engram查表与层内计算分别计时</h2><p>DP0的两次_engram_host_uva_gather_dequant_kernel总并集0.806356ms，与本窗口其他Device任务并集的交集为0；最后一次查表比layer0首个HcPre早0.306286ms结束。其余15个DP同样没有重叠。因而本批样本不能声称“查表已被掩盖”。这只检查当前关联任务，没有用跨rank活动推断本rank依赖被隐藏。</p><p>这两次查表以外，DP0在40层窗口内还有11.179944ms独占Engram计算。A5所选P执行未出现Engram计算或查表，不将A3有而A5未执行的功能算作同功能差额。</p></section>"
+    detail += progress_details(progress)
     detail += priority_details(priorities)
     detail += "<section><h2>固定参考源码</h2><p>以下是固定参考SHA，解释调用职责和接口约束；两边采集镜像的精确SHA未提供，不能将参考SHA冒充采集版本。实际是否执行某路径，以任务和捕获的调用栈为准。</p>"
     for s in sources:

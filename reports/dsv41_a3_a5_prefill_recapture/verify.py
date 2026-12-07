@@ -8,6 +8,7 @@ import csv
 import gzip
 import hashlib
 import json
+import subprocess
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -103,6 +104,35 @@ def main():
         for r in workers
     )
     assert "QuantType.W4A8MXFP" in priorities["current_sources"][0]["snippet"]
+    progress = json.loads((HERE / "progress_20261207.json").read_text())
+    assert progress["date"] == "2026-12-07" and progress["new_npu_benchmark"] is False
+    assert [v["batch_visibility_cache"] for v in progress["versions"]] == [False, True, False, True]
+    assert all(v["helper_still_uses_repeat_interleave"] for v in progress["versions"])
+    upstream = {p["number"]: p for p in progress["upstream"]}
+    assert upstream[22194]["merged"] and upstream[24094]["merged"]
+    assert not upstream[24260]["merged"] and not upstream[24260]["npu_performance_verified"]
+    audit = progress["dp_entry_audit"]
+    assert (
+        abs(
+            audit["worker_entry_difference_ms"] + audit["local_pre_sync_difference_ms"] - audit["arrival_difference_ms"]
+        )
+        < 1e-8
+    )
+    assert abs(audit["arrival_difference_ms"] - priorities["current_a3"]["same_node_sync_entry_spread_ms"]) < 1e-8
+    assert progress["code_flow"].index("DP同步") < progress["code_flow"].index("Attention／replay元数据")
+    ledger = json.loads((HERE.parent / "llm_service_optimization/tasks.json").read_text())
+    task_ids = {t["id"] for t in ledger["tasks"]}
+    assert all(set(p["tasks"]) <= task_ids for p in progress["plans"])
+    if args.raw:
+        repo = Path("/home/gengc/code/open_source/vllm/vllm-ascend")
+        for version in progress["versions"]:
+            content = subprocess.check_output(["git", "show", f"{version['sha']}:{version['source_path']}"], cwd=repo)
+            assert hashlib.sha256(content).hexdigest() == version["source_sha256"]
+        runner = progress["runner_source"]
+        content = subprocess.check_output(
+            ["git", "show", f"{runner['sha']}:{runner['source_path']}"], cwd=runner["repo"]
+        )
+        assert hashlib.sha256(content).hexdigest() == runner["source_sha256"]
     pages = {}
     for name in ("report.html", "details.html"):
         parsed = Links()
@@ -153,6 +183,10 @@ def main():
         raw_cache_verified=args.raw is not None,
         priority_workers_verified=len(workers),
         cross_capture_source_hashes="PASS",
+        progress_date=progress["date"],
+        branch_snapshots_verified=len(progress["versions"]),
+        dp_arrival_decomposition="PASS",
+        runtime_or_npu_changes=False,
         html_links="PASS",
     )
     (HERE / "validation.json").write_text(json.dumps(result, indent=2) + "\n")
