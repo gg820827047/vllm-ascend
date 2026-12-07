@@ -86,12 +86,23 @@
     if (!row) return;
     reset();
     row.querySelector("details").open = true;
+    for (let node = row.parentElement; node; node = node.parentElement) {
+      if (node.tagName === "DETAILS") node.open = true;
+    }
   });
-  function openMechanismFromHash() {
+  function openFromHash() {
     const target = document.getElementById(location.hash.slice(1));
-    if (target && target.matches("details.mechanism-note")) target.open = true;
+    if (!target) return;
+    for (let node = target; node; node = node.parentElement) {
+      if (node.tagName === "DETAILS") node.open = true;
+    }
+    if (target.matches("[data-task]")) {
+      reset();
+      target.querySelector("details").open = true;
+    }
+    requestAnimationFrame(() => target.scrollIntoView({block: "start"}));
   }
-  window.addEventListener("hashchange", openMechanismFromHash);
-  openMechanismFromHash();
+  window.addEventListener("hashchange", openFromHash);
+  openFromHash();
   applyFilters();
 })();

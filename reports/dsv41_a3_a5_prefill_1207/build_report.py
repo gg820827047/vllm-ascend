@@ -111,6 +111,7 @@ def main():
     plans = [dict(p, cost_ms=c[p["cost_key"]] if p["cost_key"] else None) for p in roadmap["plans"]]
     (HERE / "optimization_plan.json").write_text(json.dumps(plans, ensure_ascii=False, indent=2) + "\n")
     body = '<p class="small">DeepSeek V4.1 · P侧 · p10_1207.tar.gz · 更新2026-12-07</p><h1>P侧模型执行：A3／A5模块对照</h1>'
+    body += '<p><b>这是此前2P2D／TP1分模块基线。</b><a href="../dsv41_a3_prefill_034/report.html">最新P：0.34／TP4的共享融合与metadata复核 →</a>。新镜像已观测共享专家及A3 Gate融合，以下旧配置计划不直接当作新部署缺项。</p>'
     body += "<p><b>前段query量已接近；整步仍未完全同shape。</b>A3为16个DP、共112次真实执行。主表使用DP0的6个相同shape step均值；A5沿用原配套P样本。其他15个DP各复算1次完整模块账本；另核对全部112次40层时序及强制均衡调用。</p>"
     body += '<nav><a href="#modules">模块耗时</a><a href="#phases">前后分段</a><a href="#ranks">16DP与均衡</a><a href="#questions">本次追问</a><a href="#next">下一步计划</a><a href="#fusion-coverage">融合覆盖</a><a href="#indexer-workload">Indexer归因</a><a href="details.html">详细证据</a><a href="../dsv41_a3_a5_pd_latest/report.html#decode">D侧对照</a><a href="../llm_service_optimization/index.html#device-nov27">全局台账</a></nav>'
     body += f'<div class="cards"><div class="card">完整Device窗口 · A3／A5<b>{full["a3_ms"]:.2f}／{full["a5_ms"]:.2f} ms</b><span class="small">A3六步均值；不是硬件速度比</span></div><div class="card">其中主模型40层<b>{target["a3_ms"]:.2f}／{target["a5_ms"]:.2f} ms</b><span class="small">其余为准备、输出、采样及草稿</span></div><div class="card">A3常见完整step<b>约 {d["median_full_ms"]:.2f} ms</b><span class="small">六步范围{d["full_range_ms"][0]:.2f}～{d["full_range_ms"][1]:.2f}ms；均值含较慢step</span></div></div>'
