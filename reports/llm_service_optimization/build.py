@@ -453,28 +453,27 @@ def render_markdown(data):
         "可先做Indexer前处理、KV写回、草稿头小算子融合的适配预研；其余先定位原因。"
         "每项写明动作、产出和实现前提，不以假设百分比估收益。暂无优化后收益实测。",
         "",
-        "## P侧最新进展与小步优化计划 · 12月7日",
+        "## P侧新长query：模块对照与下一步 · 12月7日",
         "",
-        "[P侧进展与计划](../dsv41_a3_a5_prefill_recapture/report.html#next)与"
-        "[分支／PR及源码依据](../dsv41_a3_a5_prefill_recapture/details.html#progress-proof)。"
-        "性能基线未变，本次新增代码和版本核对，尚无优化后收益。以下按实施顺序安排，不是预计收益排序。",
+        "[最新P模块对照](../dsv41_a3_a5_prefill_1207/report.html)与"
+        "[任务／源码依据](../dsv41_a3_a5_prefill_1207/details.html)。"
+        "16DP共112次真实执行；主表为DP0六个相同shape step均值，Device1504.99／582.70ms，"
+        "40层1427.42／578.37ms（A3／A5）。前段12284／11791接近；后段128／768、请求数及KV历史仍不同。",
         "",
-        "- 先做 / A05：确认运行SHA。旧0.32／旧RFC评估回移"
-        "[#22194](https://github.com/vllm-project/vllm-ascend/pull/22194)，"
-        "当前release／RFC已包含，只验证命中。接入同batch可见长度与CPU视图复用，做数值回归和A3同配置A/B。",
-        "- 随后 / B03：在复用后的新基线上评估"
-        "[#24260](https://github.com/vllm-project/vllm-ascend/pull/24260)，"
-        "按请求算基值后展开，减少四次高级索引。PR未合入；先做变长／空请求等价性和A3 NPU回归，再测完整step。",
-        "- 并行定位 / A04、C03：本机163.13ms同步到达差中，141.26ms已在Runner入口。"
-        "补EngineCore下发、RPC收发、Runner入口、状态更新及同步前后打点，对齐32DP同轮后再确定改动。"
-        "metadata在同轮DP同步之后，不能解释此前晚到。",
-        "- 并行定位 / B05：暖机后拆EP32 MegaMoE的Dispatch、计算、Combine与等待，"
-        "核对有效／接收token及专家负载，再确定框架、通信或计算改动。B11先查W8A8共享专家接口，不能强开W4A8MXFP路径。",
+        "- 先验证 / A08：确认版本支持后，仅开启multistream_engram_overlap，检查首消费者event与buffer生命周期，"
+        "再做完整step和TTFT／吞吐A/B。当前查表17.02ms未掩盖，是涉及成本，非保证收益。",
+        "- 框架适配 / B08：保留MegaMoE／W8A8，适配共享专家提前提交与等待协议；"
+        "旧0.32／当前RFC强制关闭shared overlap，不能只改开关或删除互斥。共享专家40.35ms当前串行。",
+        "- 融合候选 / B12：迁移DeepInfer A3 Engram Gate向量融合，保留旋转GEMM；"
+        "向量链38.35ms是涉及成本，先数值及NPU回归，再完整step验证。",
+        "- 并行归因 / B05、B04：拆MoE计算与等待、EP32负载以及Attention的KV历史／缓存差异。"
+        "HC双方已有融合，不把大额差异全算可回收框架成本；单算子内部改写后置。",
+        "- 小优化 / A05、B03：核对#22194与#24260；21次RepeatInterleave约0.37ms，"
+        "helper约2.73ms，降为小优化，不将整段metadata时间算作收益。",
         "",
-        "G04继续补全EP组与多轮稳定基线，先排除初始化及采集扰动。"
-        "每次只改一项；缓存命中／replay和无缓存长prefill分别验收。"
-        "交付基线、仅复用、复用＋索引精简的准备Host／Device、40层、完整step、TTFT／吞吐和波动。"
-        "旧8.14ms驻留和不能重复算作两项收益；单算子内实现修改后置。个人责任待认领。",
+        "关注成本不可直接相加。用户称本轮应已开强制专家均衡，未核实启动实参、旧轮未知。"
+        "Runner至首任务长延迟已有前序step设备积压证据，不能直接归因CPU或Scheduler入队。"
+        "暂无优化后收益实测。",
         "",
         "## 全局位置、四类主线与边界观测",
         "",

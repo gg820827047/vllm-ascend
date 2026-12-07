@@ -299,6 +299,7 @@ def main():
     sources = source_evidence()
     ref = lambda name, label: f'<a href="details.html#src-{name}">{label}</a>'
     body = '<div class="small">DeepSeek V4.1 · P侧复采 · 10_p.tar.gz · 更新2026-12-07</div><h1>A3 P侧进展与小步优化计划</h1>'
+    body += '<p class="note">本页保留10_p.tar.gz的历史分析。新包前段已达到约12k query，<a href="../dsv41_a3_a5_prefill_1207/report.html">最新P模块对照与优化顺序请看这里</a>。</p>'
     body += "<p><b>16个 DP 各采到1次完整真实执行，其后各4次为 dummy；这次可以核对真实执行路径和模块分布。</b>前段 query 只有1792～2816，与 A5 的11791仍不一致，不能据此给出同工作量性能比或预计优化收益。</p>"
     body += '<nav><a href="#progress">最新进展</a><a href="#next">优化点与计划</a><a href="#time">整体与前后20层</a><a href="#modules">模块对照</a><a href="#findings">采集结论</a><a href="details.html">详细证据</a><a href="../dsv41_a3_a5_pd_latest/report.html#decode">D侧报告</a><a href="../dsv41_a3_a5_fusions/index.html#deepinfer">DeepInfer迁移候选</a></nav>'
     body += '<section id="progress"><h2>最新进展</h2><ul>'
