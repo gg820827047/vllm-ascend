@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import gzip
 import hashlib
 import json
@@ -48,6 +49,37 @@ def union(values):
     return sum(e - s for s, e in out)
 
 
+def verify_followup(ranks):
+    """Cross-check new per-layer timing against the preserved per-step totals."""
+    with (HERE / "indexer_layer_timing.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    expected_layers = {2, 8, 14, 20, 24, 28, 32, 36}
+    keys = {(int(r["dp"]), int(r["step"]), int(r["layer"])) for r in rows}
+    assert len(rows) == len(keys) == 896
+    assert keys == {(dp, step, layer) for dp in range(16) for step in range(7) for layer in expected_layers}
+    totals = defaultdict(float)
+    for r in rows:
+        assert abs((int(r["end_ns"]) - int(r["start_ns"])) / 1e6 - float(r["duration_ms"])) < 1e-6
+        totals[int(r["dp"]), int(r["step"])] += float(r["duration_ms"])
+    for r in ranks["steps"]:
+        assert abs(totals[r["dp"], r["step"]] - r["qli_ms"]) < 1e-6
+    assert len(ranks["layer_spreads"]) == 280
+    evidence = read(HERE / "followup_evidence.json")
+    assert not evidence["exact_key_lengths_known"] and not evidence["gains_measured"]
+    for example in evidence["indexer_examples"]:
+        row = next(r for r in rows if all(int(r[k]) == example[k] for k in ["dp", "step", "layer"]))
+        assert abs(float(row["duration_ms"]) - example["indexer_ms"]) < 1e-6
+    tasks = {t["id"] for t in read(HERE.parent / "llm_service_optimization" / "tasks.json")["tasks"]}
+    roadmap = read(HERE / "roadmap.json")
+    assert all(p["task"] in tasks for p in roadmap["plans"])
+    assert len(roadmap["fusion_coverage"]) == 10
+    assert all(p["task"] in tasks for p in roadmap["fusion_coverage"])
+    assert {"B13", "B14", "D10"} <= tasks
+    upstream = read(HERE / "upstream_opportunities.json")
+    assert upstream["merged"] and not upstream["local_mode3_available"] and not upstream["local_npu_validation"]
+    return rows
+
+
 def main():
     """Verify independent interval unions and physical keys, not just file presence."""
     p = argparse.ArgumentParser(description=__doc__)
@@ -67,6 +99,7 @@ def main():
         for r in ranks["force_eplb"]["per_rank"]
     )
     indexed = {(r["dp"], r["step"]): r for r in ranks["steps"]}
+    indexer_rows = verify_followup(ranks)
     for r in x["a3"]:
         assert abs(indexed[(r["dp"], r["step"])]["target_ms"] - r["windows"]["target_layers"]["wall_ms"]) < 1e-6
     cohort = [r for r in x["a3"] if dict(dp=r["dp"], step=r["step"]) in d["cohort"]]
@@ -162,6 +195,9 @@ def main():
                         ids,
                     )
                 ]
+            for row in indexer_rows:
+                if int(row["dp"]) == dp:
+                    assert tuple(int(row[k]) for k in ["start_ns", "stream", "task", "connection"]) in physical
             for capture in info["index"]:
                 runner = capture["runner"]
                 sample = capture["sample"]
@@ -221,6 +257,7 @@ def main():
         rank_rounds_verified=7,
         force_eplb_calls_verified=4816,
         force_eplb_confirmed=True,
+        plan_followup=dict(indexer_tasks_verified=len(indexer_rows), layer_windows=280, fusion_items=10, tasks=48),
     )
     (HERE / "validation.json").write_text(json.dumps(result, indent=2) + "\n")
     print(result)

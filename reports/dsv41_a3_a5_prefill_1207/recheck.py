@@ -19,6 +19,7 @@ def main():
     """Join physical tasks to their submitting calls, then to target-layer scopes."""
     all_steps = []
     all_layers = []
+    indexer_rows = []
     forced = []
     for info in json.loads((HERE / "inventory.json").read_text()):
         dp = info["dp"]
@@ -150,6 +151,9 @@ def main():
         for v in layers:
             mega = next(r for r in v["rows"] if r["type"] == "MegaMoe")
             all_layers.append(dict(dp=dp, step=v["step"], layer=v["layer"], mega=mega))
+            for op in v["rows"]:
+                if op["type"] == "VllmAscendQuantLightningIndexerV2":
+                    indexer_rows.append(dict(dp=dp, step=v["step"], layer=v["layer"], **op))
         print(f"DP{dp}: force={len(force)} target_layers={len(layers)}", flush=True)
     assert len(all_steps) == 112 and len(all_layers) == 4480
     assert all(r["total"] == 301 and all(v["target"] == 40 and v["draft"] == 3 for v in r["per_step"]) for r in forced)
@@ -194,6 +198,23 @@ def main():
                 ranks=rows,
             )
         )
+    layer_spreads = []
+    for step in range(7):
+        for layer in range(40):
+            rows = [r for r in all_layers if r["step"] == step and r["layer"] == layer]
+            first = min(rows, key=lambda r: r["mega"]["start_ns"])
+            last = max(rows, key=lambda r: r["mega"]["start_ns"])
+            layer_spreads.append(
+                dict(
+                    step=step,
+                    layer=layer,
+                    start_spread_ms=(last["mega"]["start_ns"] - first["mega"]["start_ns"]) / 1e6,
+                    end_spread_ms=(max(r["mega"]["end_ns"] for r in rows) - min(r["mega"]["end_ns"] for r in rows))
+                    / 1e6,
+                    first_dp=first["dp"],
+                    last_dp=last["dp"],
+                )
+            )
     out = dict(
         date="2026-12-07",
         scope="Captured DP0-15 of EP32; all seven complete target rounds. Round alignment checked by full layer sequence and last-layer completion spread, not local counters alone.",
@@ -205,6 +226,7 @@ def main():
         ),
         rounds=rounds,
         layer_examples=examples,
+        layer_spreads=layer_spreads,
         steps=all_steps,
     )
     (HERE / "rank_recheck.json").write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n")
@@ -212,6 +234,10 @@ def main():
         wr = csv.DictWriter(f, fieldnames=list(all_steps[0]), lineterminator="\n")
         wr.writeheader()
         wr.writerows(all_steps)
+    with (HERE / "indexer_layer_timing.csv").open("w") as f:
+        wr = csv.DictWriter(f, fieldnames=list(indexer_rows[0]), lineterminator="\n")
+        wr.writeheader()
+        wr.writerows(indexer_rows)
     print(rounds, flush=True)
 
 

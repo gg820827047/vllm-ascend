@@ -34,6 +34,64 @@ def escape(value):
     return html.escape(str(value), quote=True)
 
 
+def prefill_plan_html():
+    """Read the P-side roadmap directly so the overview cannot keep stale actions."""
+    base = ROOT.parent / "dsv41_a3_a5_prefill_1207"
+    plans = json.loads((base / "roadmap.json").read_text())["plans"]
+    body = '<section id="device-nov27" class="panel"><h2>P侧：大额差异归因与融合实施计划</h2>'
+    body += (
+        "<p>沿用P1207基线：16DP共112次真实执行；DP0六个同shape step均值，"
+        "Device <b>1504.99／582.70ms</b>，40层 <b>1427.42／578.37ms</b>（A3／A5）。"
+        "前段12284／11791接近，尾段128／768、KV历史、量化与EP仍不同。"
+        "优先级依据可控性、接口成熟度和关键路径，不是把原始差额当成收益。</p>"
+        '<div class="table-wrap"><table><thead><tr><th>安排／台账</th>'
+        "<th>具体动作</th><th>验收</th></tr></thead><tbody>"
+    )
+    for plan in plans:
+        body += (
+            f"<tr><td><b>{escape(plan['title'])}</b><br>{escape(plan['kind'])} · "
+            f'<a href="#task-{plan["task"]}">{plan["task"]}</a></td>'
+            f"<td>{escape(plan['action'])}</td><td>{escape(plan['acceptance'])}</td></tr>"
+        )
+    body += (
+        "</tbody></table></div><p>原融合差异表各项均已映射，Indexer Q/W及KV链新增B13／B14；"
+        "共享专家#22207已合入，旧目录仍需mode3依赖与CANN适配。"
+        "Engram Gate可迁移到ops/triton，不要求先改写AscendC。暂无本地优化后收益实测。</p>"
+        '<p><a href="../dsv41_a3_a5_prefill_1207/report.html#module-actions">模块差额与行动入口</a> · '
+        '<a href="../dsv41_a3_a5_prefill_1207/report.html#fusion-coverage">融合覆盖清单</a> · '
+        '<a href="../dsv41_a3_a5_prefill_1207/report.html#indexer-workload">Indexer归因证据</a></p></section>'
+    )
+    return body
+
+
+def prefill_plan_markdown():
+    """Keep the Markdown overview tied to the same authoritative roadmap."""
+    base = ROOT.parent / "dsv41_a3_a5_prefill_1207"
+    plans = json.loads((base / "roadmap.json").read_text())["plans"]
+    lines = [
+        "## P侧新长query：模块差额、融合覆盖与下一步 · 12月7日",
+        "",
+        "[P侧模块及行动入口](../dsv41_a3_a5_prefill_1207/report.html#module-actions) · "
+        "[融合覆盖](../dsv41_a3_a5_prefill_1207/report.html#fusion-coverage) · "
+        "[Indexer工作量证据](../dsv41_a3_a5_prefill_1207/report.html#indexer-workload)。",
+        "",
+        "沿用P1207基线，Device1504.99／582.70ms、40层1427.42／578.37ms。"
+        "前段query接近，尾段、实际KV、量化与EP仍不同；差额不是预计收益。",
+        "",
+    ]
+    lines.extend(f"- {p['title']} / {p['task']}（{p['kind']}）：{p['action']}" for p in plans)
+    lines.extend(
+        [
+            "",
+            "原融合表逐项映射；B13/B14补齐Indexer Q/W及KV链。"
+            "#22207已合入A3 W8A8共享融合，旧分支先适配mode3依赖和CANN。"
+            "Engram Gate可先迁移Triton；暂无本地优化后NPU收益实测。",
+            "",
+        ]
+    )
+    return lines
+
+
 def enrich(data):
     stage_names = {s["id"]: s["title"] for s in data["stages"]}
     stage_names["X"] = "跨阶段"
@@ -383,6 +441,7 @@ def render_html(data):
         "THEMES": category_cards,
         "OBSERVABILITY": observability_html(data),
         "RECENT": recent_html(data),
+        "P1207_PLAN": prefill_plan_html(),
         "MULTISTREAM_REVIEW": multistream_review_html(data),
         "PEER_REVIEW": peer_html(data),
         "HISTORY": history,
@@ -453,29 +512,7 @@ def render_markdown(data):
         "可先做Indexer前处理、KV写回、草稿头小算子融合的适配预研；其余先定位原因。"
         "每项写明动作、产出和实现前提，不以假设百分比估收益。暂无优化后收益实测。",
         "",
-        "## P侧新长query：模块对照与下一步 · 12月7日",
-        "",
-        "[最新P模块对照](../dsv41_a3_a5_prefill_1207/report.html)与"
-        "[任务／源码依据](../dsv41_a3_a5_prefill_1207/details.html)。"
-        "16DP共112次真实执行；主表为DP0六个相同shape step均值，Device1504.99／582.70ms，"
-        "40层1427.42／578.37ms（A3／A5）。前段12284／11791接近；后段128／768、请求数及KV历史仍不同。",
-        "",
-        "- 先验证 / A08：确认版本支持后，仅开启multistream_engram_overlap，检查首消费者event与buffer生命周期，"
-        "再做完整step和TTFT／吞吐A/B。当前查表17.02ms未掩盖，是涉及成本，非保证收益。",
-        "- 框架适配 / B08：保留MegaMoE／W8A8，适配共享专家提前提交与等待协议；"
-        "旧0.32／当前RFC强制关闭shared overlap，不能只改开关或删除互斥。共享专家40.35ms当前串行。",
-        "- 融合候选 / B12：迁移DeepInfer A3 Engram Gate向量融合，保留旋转GEMM；"
-        "向量链38.35ms是涉及成本，先数值及NPU回归，再完整step验证。",
-        "- 并行归因 / B05、B04：拆MoE计算与等待、EP32负载以及Attention的KV历史／缓存差异。"
-        "HC双方已有融合，不把大额差异全算可回收框架成本；单算子内部改写后置。",
-        "- 修复仍保留 / A05、B03：继续回移／验证#22194，另核对#24260；21次RepeatInterleave约0.37ms，"
-        "helper约2.73ms只是设备驻留；Host prepare_attn均值85.98ms。"
-        "#22194保留第一批框架修复／命中验证，不据helper驻留给端到端收益设上限。",
-        "",
-        "关注成本不可直接相加。本轮强制专家均衡已由16DP共4816次真实调用确认，旧轮仍未知。"
-        "Runner至首任务长延迟已有前序step设备积压证据，不能直接归因CPU或Scheduler入队。"
-        "暂无优化后收益实测。",
-        "",
+        *prefill_plan_markdown(),
         "## 全局位置、四类主线与边界观测",
         "",
         "```text",

@@ -64,6 +64,39 @@ def split_module_table(data):
     return table(["模块", "前20层 A3", "前20层 A5", "前段差额", "后20层 A3", "后20层 A5", "后段差额"], rows)
 
 
+def roadmap_sections(roadmap, evidence):
+    """Show every large module and legacy fusion item with an explicit disposition."""
+    body = '<section id="module-actions"><h2>P侧大额差异：每项都对应下一步</h2><p>沿用上方独占时间口径；MoE在这里合并共享专家以对齐功能边界。差额仅用于选观察点，量化、实际KV历史、尾段shape及EP差异尚未消除。</p>'
+    body += table(
+        ["模块", "A3／A5 ms", "差额 ms", "下一步入口"],
+        [
+            [esc(r["module"]), f"{r['a3_ms']:.2f}／{r['a5_ms']:.2f}", f"{r['delta_ms']:+.2f}", esc(r["action"])]
+            for r in evidence["module_actions"]
+        ],
+    )
+    body += "<p>Engram在A5该P样本中未执行，单列A3可控项：查表多流A08、Gate融合B12，不把它称为A5融合优势。</p></section>"
+    body += '<section id="fusion-coverage"><h2>原融合差异表是否已覆盖</h2><p><b>此前未全部进入P主计划，现逐项补齐。</b>Indexer Q/W、Compressor、Indexer K后处理及KV写回已对应B13／B14；已有融合、格式不兼容和独立候选分开处理。</p>'
+    body += table(
+        ["模块／原证据", "本轮A3／A5", "覆盖与执行动作"],
+        [
+            [
+                f"<b>{esc(r['module'])}</b><br>{esc(r['coverage'])}",
+                f"A3：{esc(r['a3'])}<br>A5：{esc(r['a5'])}",
+                f"<a href='../llm_service_optimization/index.html#task-{r['task']}'>{r['task']}</a>：{esc(r['action'])}",
+            ]
+            for r in roadmap["fusion_coverage"]
+        ],
+    )
+    body += '<p><a href="../dsv41_a3_a5_fusions/index.html">原P／D融合差异与固定候选</a> · <a href="fusion_coverage.csv">覆盖表CSV</a> · <a href="operator_residence.csv">本轮算子任务数与驻留和</a></p><p class="small">算子驻留和可包含等待及重叠，不能与模块独占时间相加。A5的MX缓存／量化ABI不直接作为A3替换目标；无兼容接口的项目才转入最后的算子实现阶段。</p></section>'
+    body += '<section id="indexer-workload"><h2>新增框架归因：Indexer工作量与EP等待</h2><p>同样约12k query不代表相同历史KV长度。七轮中，第2／8／14层进入MegaMoE的跨度反复扩大，第20层跨度为43.08～59.99ms；通信又拉齐结束。以下为首轮任务的真实驻留，不是额外收益预算。</p>'
+    body += table(
+        ["DP", "层", "Indexer ms", "MegaMoE ms"],
+        [[r["dp"], r["layer"], f"{r['indexer_ms']:.2f}", f"{r['mega_ms']:.2f}"] for r in evidence["indexer_examples"]],
+    )
+    body += '<p><b>目前未取得有效K长度数组内容，KV历史不同仍是待验证假设。</b>先补逐请求query、已计算长度、有效K、replay_start和candidate模式；按对应EP轮次关联。若证实工作量驱动差异，再进入D10成本感知路由／chunk预算设计。2k阈值会改变batch与内核效率，仅作为后续单因素试探；现有DPLB与强制专家均衡均不保证Indexer逐step工作量相同。</p><details><summary>重放与工作量观测边界</summary><p>第2／8／14／20层生成长程KV并更新索引；第24／28／32／36层复用第20层KV、重新计算索引；其他相关层复用索引。SWA局部状态与长程KV分开。Prefix恢复若缺SWA窗口，历史重放token会占本step预算；后段Decoder尾窗裁剪则减少执行query。记录时区分新token、历史重放和裁剪后query，不把相同query或buffer容量视为相同工作量。</p><p>CPU进度可能是异步上界，少量定向dump核对设备实参；不要在每层加入device-to-host同步或新collective。C1／C2、候选模式和因果边界均影响成本，Σq×k只作初步指标。</p></details><p><a href="indexer_layer_timing.csv">16DP×7轮Indexer任务</a> · <a href="followup_evidence.json">归因与模块行动证据</a></p></section>'
+    return body
+
+
 def main():
     """Render the brief, with long evidence and compatibility notes linked separately."""
     d = json.loads((HERE / "report_data.json").read_text())
@@ -73,68 +106,13 @@ def main():
     full = d["tables"]["full"]
     target = d["tables"]["target_layers"]
     ranks = json.loads((HERE / "rank_recheck.json").read_text())
-    plans = [
-        dict(
-            id="P1",
-            task="A08",
-            title="先验证 Engram 多流准备",
-            kind="已有框架开关",
-            cost_ms=c["lookup_mean_ms"],
-            action="在确认运行版本支持后，整个P通信组一致增加 additional-config.multistream_engram_overlap=true；沿用现有辅助流与首个消费者event，保持量化／拓扑／输入不变。",
-            acceptance="OFF/ON验证查表确实提前、消费者仍等正确事件、输出与跨step buffer生命周期正确；看完整step和TTFT／吞吐，不能只看流数。",
-            limit="当前查表与其他本step任务重叠为0；平均17.02ms是涉及成本，不是保证收益。",
-            source="engram-producer",
-        ),
-        dict(
-            id="P2",
-            task="B08",
-            title="适配共享专家与 MegaMoE 重叠",
-            kind="框架代码适配",
-            cost_ms=c["shared_mean_ms"],
-            action="保留MegaMoE和W8A8。旧0.32／当前RFC会强制关闭该overlap；参照当前指定目录的shared输入就绪、Gate-Up提前提交和消费等待协议适配，再开启multistream_overlap_shared_expert。",
-            acceptance="先验证支持矩阵、HCCL顺序、共享结果及事件生命周期，再单因素A/B；比较完整MoE层墙钟，检查并发Cube／带宽竞争。",
-            limit="不能只删互斥保护，也不能当作A5那种MegaMoE内共享专家融合；40.35ms独立任务并非全部可隐藏。",
-            source="legacy-mutex",
-        ),
-        dict(
-            id="P3",
-            task="B12",
-            title="迁移 A3 Engram Gate 向量融合",
-            kind="复用现成融合候选",
-            cost_ms=c["gate_vector_mean_ms"],
-            action="从已核对的DeepInfer A3 Gate实现开始：保留旋转GEMM，融合后续FP32归约、gate、mask与残差；先以现成Triton实现验证，再决定自定义算子封装。",
-            acceptance="核对Quarot基变换、mask方向、FP32归约和BF16舍入；先真实shape数值回归与NPU微基准，再完整step A/B。",
-            limit="38.35ms是68项Gate任务中扣除旋转GEMM后的驻留和；融合仍须完成必要计算，没有实测可回收值。",
-            source="engram-gate",
-        ),
-        dict(
-            id="P4",
-            task="B05",
-            title="并行定位 MoE／Attention 大差额",
-            kind="归因分析",
-            cost_ms=None,
-            action="优先定位step3首层MegaMoE约0.5s共同停留：补另一台P的同轮到达与算子内部通信阶段，保留专家token统计，区分计算与等待；Attention补实际query边界、KV长度、缓存格式。HC双方已有融合，先保留同shape单算子证据。",
-            acceptance="形成框架等待、负载、量化／缓存和内核实现的可解释拆分；明确是哪段代码能改，再立项。",
-            limit="当前量化、EP和KV历史不同，不能把整个模块差额登记成框架优化收益；单算子内部改写后置。",
-            source=None,
-        ),
-        dict(
-            id="P5",
-            task="A05",
-            title="第一批框架修复：prepare metadata",
-            kind="已有补丁核对／小改动",
-            cost_ms=c["helper_total_mean_ms"],
-            action="继续回移／验证#22194的等价组复用、有效slot范围及适用配置的producer依赖；已包含则验证命中。#24260索引精简独立验证。本轮21次RepeatInterleave约0.37ms，helper约2.73ms。",
-            acceptance="不同floor／后续构建不复用；分别核对调用数、数值与完整step，覆盖空请求和恢复。",
-            limit="2.73ms仅为helper设备驻留，不能代表完整prepare或补丁收益上限；Host prepare_attn均值85.98ms（范围80.30～94.45ms），是否暴露在关键路径要用A/B验证。",
-            source=None,
-        ),
-    ]
-    plans = [plans[0], plans[4], plans[1], plans[2], plans[3]]
+    roadmap = json.loads((HERE / "roadmap.json").read_text())
+    followup = json.loads((HERE / "followup_evidence.json").read_text())
+    plans = [dict(p, cost_ms=c[p["cost_key"]] if p["cost_key"] else None) for p in roadmap["plans"]]
     (HERE / "optimization_plan.json").write_text(json.dumps(plans, ensure_ascii=False, indent=2) + "\n")
     body = '<p class="small">DeepSeek V4.1 · P侧 · p10_1207.tar.gz · 更新2026-12-07</p><h1>P侧模型执行：A3／A5模块对照</h1>'
     body += "<p><b>前段query量已接近；整步仍未完全同shape。</b>A3为16个DP、共112次真实执行。主表使用DP0的6个相同shape step均值；A5沿用原配套P样本。其他15个DP各复算1次完整模块账本；另核对全部112次40层时序及强制均衡调用。</p>"
-    body += '<nav><a href="#modules">模块耗时</a><a href="#phases">前后分段</a><a href="#ranks">16DP与均衡</a><a href="#questions">本次追问</a><a href="#next">优化点与计划</a><a href="details.html">详细证据</a><a href="../dsv41_a3_a5_pd_latest/report.html#decode">D侧对照</a><a href="../llm_service_optimization/index.html#device-nov27">全局台账</a></nav>'
+    body += '<nav><a href="#modules">模块耗时</a><a href="#phases">前后分段</a><a href="#ranks">16DP与均衡</a><a href="#questions">本次追问</a><a href="#next">下一步计划</a><a href="#fusion-coverage">融合覆盖</a><a href="#indexer-workload">Indexer归因</a><a href="details.html">详细证据</a><a href="../dsv41_a3_a5_pd_latest/report.html#decode">D侧对照</a><a href="../llm_service_optimization/index.html#device-nov27">全局台账</a></nav>'
     body += f'<div class="cards"><div class="card">完整Device窗口 · A3／A5<b>{full["a3_ms"]:.2f}／{full["a5_ms"]:.2f} ms</b><span class="small">A3六步均值；不是硬件速度比</span></div><div class="card">其中主模型40层<b>{target["a3_ms"]:.2f}／{target["a5_ms"]:.2f} ms</b><span class="small">其余为准备、输出、采样及草稿</span></div><div class="card">A3常见完整step<b>约 {d["median_full_ms"]:.2f} ms</b><span class="small">六步范围{d["full_range_ms"][0]:.2f}～{d["full_range_ms"][1]:.2f}ms；均值含较慢step</span></div></div>'
     body += (
         '<section id="shape"><h2>可比到什么程度</h2>'
@@ -205,8 +183,9 @@ def main():
         ],
     )
     body += '<p>除首轮跨度27.09ms（约1.97%）外，其余六轮40层跨度仅0.19～0.71ms；但这不能证明没有物理慢卡，因为collective会把完成时刻拉齐。MegaMoE驻留包含计算及等待，也不能把驻留较长的DP直接叫慢卡。</p><p><b>更值得排查的是step3的共同异常：</b>本节点全部DP首层MegaMoE驻留522.29～523.45ms，进入差1.10ms、结束差0.17ms；本节点看不到相应500ms晚到者。需优先补另一台P与融合算子内部通信／等待阶段，不能据此定责某张卡。<a href="details.html#rank-proof">逐轮、逐层证据</a></p></section>'
+    body += roadmap_sections(roadmap, followup)
     body += (
-        '<section id="next"><h2>下一步：先改可控的框架路径，再做融合适配</h2><p><b>关注成本不是预计收益。</b>先做低成本单因素验证；大额差异并行归因，硬件和既有量化差异不作为可消除目标。</p>'
+        '<section id="next"><h2>下一步：先改可控的框架路径，再做融合适配</h2><p><b>关注成本不是预计收益。</b>首批归因与已有框架修复并行；有兼容接口再做融合适配，无接口的内核改写后置。顺序不是原始差额排序，硬件与既有量化不作为可消除目标。</p>'
         + table(
             ["安排／位置", "具体做什么", "交付与验收"],
             [
@@ -214,14 +193,15 @@ def main():
                     f"<b>{esc(p['title'])}</b><br>{esc(p['kind'])}"
                     + (f"<br>涉及成本 {p['cost_ms']:.2f}ms" if p["cost_ms"] is not None else ""),
                     esc(p["action"]),
-                    esc(p["acceptance"]),
+                    esc(p["acceptance"])
+                    + f"<br><a href='../llm_service_optimization/index.html#task-{p['task']}'>台账 {p['task']}</a>",
                 ]
                 for p in plans
             ],
         )
         + "<details><summary>限制与收益口径</summary>"
         + "".join(f"<p><b>{esc(p['title'])}</b>：{esc(p['limit'])}</p>" for p in plans)
-        + '<p>共享专家多流与未来的共享专家原生融合不能重复计收益；多流资源竞争也可能使总时间变长。所有候选保持原量化／拓扑，最终用A3同配置完整step、TTFT／吞吐、正确性和波动验收。</p></details><p><a href="details.html#plans">源码、旧分支互斥与任务依据</a> · <a href="optimization_plan.json">结构化计划</a></p></section>'
+        + '<p>共享专家原生融合已有上游实现；与备选多流方案不能重复计收益。多流资源竞争也可能使总时间变长。所有候选保持原量化／拓扑，最终用A3同配置完整step、TTFT／吞吐、正确性和波动验收。</p></details><p><a href="details.html#plans">源码、旧分支互斥与任务依据</a> · <a href="optimization_plan.json">结构化计划</a></p></section>'
     )
     body += '<script>document.getElementById("window-select").addEventListener("change",function(){document.querySelectorAll(".budget").forEach(el=>el.hidden=el.id!=="budget-"+this.value)});</script>'
     (HERE / "report.html").write_text(page("P侧A3／A5模块耗时与优化计划 · 1207", body))
@@ -277,7 +257,7 @@ def main():
     detail += '<section id="plans"><h2>计划对应源码与限制</h2>'
     for p in plans:
         detail += f"<h3>{esc(p['title'])}</h3><p>{esc(p['action'])}</p><p>{esc(p['limit'])}</p>"
-    detail += '<p>旧0.32／当前RFC对enable_fused_mc2归一化后的1与shared overlap存在互斥，即用户设2开启MegaMoE也可能触发关闭。当前指定目录已有不同的共享提交协议，不能只删除旧保护；需一起核对并适配输入、router及输出就绪关系。W8A8原生共享融合仍是另一接口事项，不混淆两者。</p><p>DeepInfer固定候选：<a href="https://github.com/lang-free/DeepInfer/blob/61eaf4058d5aae1ba61eb725dded86b8117fdc8e/deepinfer/ascend_910c/ops/engram_gate.py">A3 Engram Gate</a>；当前是Triton源码，不是可直接放进csrc编译的AscendC实现。没有本地迁移后NPU实测。</p>'
+    detail += '<p>共享专家更新：上游#22207已于2026-11-23合入main，提供A3 W8A8的enable_fused_mc2=3路径。当前指定目录4ec6dc77仍只接受旧接口，不能直接改参数；先核对mode3前置依赖和CANN ABI。原生共享融合优先核对，B08多流适配作为条件不具备时的备选，两者不重复计收益。<a href="https://github.com/vllm-project/vllm-ascend/pull/22207">PR</a> · <a href="upstream_opportunities.json">固定状态快照</a></p><p>DeepInfer A3 Engram Gate可以适配到ops/triton，由Triton Ascend运行；无需先改写为AscendC或放进csrc。当前尚无本地迁移后的NPU实测。<a href="https://github.com/lang-free/DeepInfer/blob/61eaf4058d5aae1ba61eb725dded86b8117fdc8e/deepinfer/ascend_910c/ops/engram_gate.py">固定候选</a>。</p>'
     for source in sources:
         snippet = "\n".join(line.rstrip() for line in source["snippet"].splitlines())
         detail += f'<details id="src-{source["id"]}"><summary>{esc(source["id"])} · {esc(source["path"])}</summary><p><a href="{esc(source["url"])}">固定参考 {source["revision"][:12]}</a>，来自用户指定目录的Git对象，不冒充采集镜像SHA。文件SHA256：{source["sha256"]}</p><pre>{esc(snippet)}</pre></details>'
