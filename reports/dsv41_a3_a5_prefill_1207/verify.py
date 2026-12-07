@@ -59,6 +59,16 @@ def main():
     assert len(inv) == 16 and {r["dp"] for r in inv} == set(range(16))
     assert all(r["real"] == r["complete"] == 7 and r["dummy"] == 0 for r in inv)
     assert len(x["a3"]) == 22
+    ranks = read(HERE / "rank_recheck.json")
+    assert len(ranks["steps"]) == 112 and len(ranks["rounds"]) == 7
+    assert ranks["force_eplb"]["total_calls"] == 4816
+    assert all(
+        r["total"] == 301 and all(s["target"] == 40 and s["draft"] == 3 for s in r["per_step"])
+        for r in ranks["force_eplb"]["per_rank"]
+    )
+    indexed = {(r["dp"], r["step"]): r for r in ranks["steps"]}
+    for r in x["a3"]:
+        assert abs(indexed[(r["dp"], r["step"])]["target_ms"] - r["windows"]["target_layers"]["wall_ms"]) < 1e-6
     cohort = [r for r in x["a3"] if dict(dp=r["dp"], step=r["step"]) in d["cohort"]]
     assert len(cohort) == 6 and all(
         r["actual_requests"] == 1 and r["hc_query"]["0"] == [12284] and r["hc_query"]["21"] == [128] for r in cohort
@@ -208,6 +218,9 @@ def main():
         html_links="PASS",
         runtime_modified=False,
         optimization_gain_measured=False,
+        rank_rounds_verified=7,
+        force_eplb_calls_verified=4816,
+        force_eplb_confirmed=True,
     )
     (HERE / "validation.json").write_text(json.dumps(result, indent=2) + "\n")
     print(result)

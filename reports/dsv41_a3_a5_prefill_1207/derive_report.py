@@ -73,6 +73,7 @@ def main():
     ]:
         stages.append(dict(label=name, window=window, **{k: table[window][k] for k in ["a3_ms", "a5_ms", "delta_ms"]}))
     gates = []
+    host_meta = []
     helpers = []
     proof = []
     for r in a:
@@ -82,6 +83,15 @@ def main():
             )
         )
         ts = raw["tasks"]
+        meta = [
+            s
+            for s in raw["evidence"]["scopes"]
+            if "/engram/model_state.py(" in s["name"]
+            and s["name"].endswith(": prepare_attn")
+            and s["start_ms"] < r["prep"]["host_end_ms"]
+        ]
+        assert len(meta) == 1
+        host_meta.append(meta[0]["end_ms"] - meta[0]["start_ms"])
         helper = [t for t in ts if any(p.endswith(": build_replay_swa_visible_lens") for p in t["parents"])]
         helpers.append(sum(t["end_ms"] - t["start_ms"] for t in helper))
         gates.append(r["cost_evidence"]["gate_resident_ms"] - r["cost_evidence"]["rotation_resident_ms"])
@@ -151,6 +161,8 @@ def main():
         helper_total_mean_ms=mean(helpers),
         repeat_mean_ms=mean(r["cost_evidence"]["repeat_resident_ms"] for r in a),
         repeat_count=21,
+        host_prepare_attn_mean_ms=mean(host_meta),
+        host_prepare_attn_range_ms=[min(host_meta), max(host_meta)],
     )
     result = dict(
         date="2026-12-07",
@@ -168,7 +180,7 @@ def main():
         median_full_ms=statistics.median(r["windows"]["full"]["wall_ms"] for r in a),
         query_ratio=12284 / 11791,
         coverage=dict(workers=16, real=112, dummy=0, accounted=22),
-        runtime_config="User believes launch configuration unchanged and force expert balance enabled; effective startup flags, runtime SHA and exact live KV lengths are not provided; prior force-balance state is unknown.",
+        runtime_config="Force expert balance confirmed by all 16 DP real call stacks: each has 7x(40+3)=301 calls. Runtime SHA and exact live KV lengths remain unprovided; prior capture force-balance state is unknown.",
         notes=[
             "Same-shape chunks are related observations from one capture, not independent repeated trials.",
             "Query totals are close at layers0-20, but request count, tail rows, KV history, quantization and EP remain different.",
