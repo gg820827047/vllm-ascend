@@ -8,11 +8,11 @@
 
 ## 当前投入
 
-- **共享专家与Engram Gate融合**（P · 已观测）：0.34已见共享权重进入MegaMoE及A3 Gate核；先做同配置验收，不重复开发。旧0.32单独核对。 台账：B11 / B12。
-- **metadata剩余准备开销**（P · 框架）：RepeatInterleave已21→2。补完整prepare_attn范围和首消费者依赖，查剩余准备任务；已有长度复用不重复回移。 台账：A05。
-- **Indexer工作量与EP等待**（P · 归因）：旧TP1样本见历史筛选长短转化为Mega等待；新TP4重新核对实际Q/K及replay工作量，再决定调度改动。 台账：B04 / B05 / D10。
-- **图外提交、元数据与采样**（D · 框架）：沿用实际B12样本，先拆提交／依赖与采集波动；对采样链检查已有融合命中，以完整step验收。 台账：A05 / B03。
-- **Indexer Q/W、Compressor与KV写回**（P／D · 兼容融合）：逐项核对A3 INT8／BF16兼容接口，再接入已有融合；Attention核心、HC已有融合，核内改写后置。 台账：B13 / B14 / B10。
+- **首层前metadata与提交**（P · 框架）：本轮首层前110.02ms；完整prepare_attn已采到，Host均值60.08ms。查派生数组／producer依赖；21→2次repeat修复不重复做。 台账：A05。
+- **Indexer历史工作量与DP分发**（P · 框架）：强制专家均衡6400次已确认；前段Mega起跑仍差17～25ms。先补实际Q/K与历史，再改新请求分发／chunk预算。 台账：B04 / B05 / D10。
+- **Engram查表多流验收**（P · 现成能力）：Gate已融合；查表8.44ms尚未被同step计算掩盖。核对multistream_engram_overlap=true及V2接线，验收首消费者event与退休join。 台账：B12。
+- **图外提交、元数据与采样**（D · 框架）：沿用实际B12样本，拆提交／依赖与采集波动；检查已有采样融合命中，以完整step验收。 台账：A05 / B03。
+- **先核对A3接口，再开发新核**（P／D · 兼容融合）：Mega共享与Engram Gate已转验收。当前Q/W、Compressor的A5接口不是A3可直接打开的开关；缺INT8/BF16后端时后置新核。 台账：B11 / B13 / B14。
 
 新P已见共享专家及A3 Engram Gate融合，metadata重复展开减少；完整prepare_attn范围待补。
 新P与此前TP1拓扑、query及profiler配置不同，不能用差额登记收益。新P的融合状态不外推到旧P／D。
