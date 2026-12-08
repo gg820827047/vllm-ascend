@@ -7,3 +7,5 @@
 - `summary.json`记录同定义区间与采集配置差异；完整prepare_attn函数耗时未采，不作同配置收益归因。
 - `python3 reports/dsv41_a3_prefill_034/build.py`从summary.json与sources.json重建页面。
 - sources.json为固定0.34分支参考，不能冒充nightly镜像的精确SHA。
+
+`fusion_capabilities.json`区分两项采集已确认的新增融合与条件性的TopK＋EPLB映射融合；`engram_layer_evidence.csv`保存layer1／14的96个Gate任务。

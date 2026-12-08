@@ -1,6 +1,6 @@
 # P／D性能分析与当前优化计划
 
-更新：2026-12-07
+更新：2026-12-08
 
 - [最新P：0.34 MegaMoE与metadata复核](../dsv41_a3_prefill_034/report.html)
 - [最新D：实际B12分模块对照](../dsv41_a3_a5_pd_latest/report.html#decode)
