@@ -62,6 +62,22 @@ def main():
         phase = next(p for p in summary["phases"] if p["window"] == n)
         assert abs(sum(r["a3_ms"] for r in rows) - phase["a3_ms"]) < 1e-6
         assert abs(sum(r["a5_ms"] for r in rows) - phase["a5_ms"]) < 1e-6
+    upgrade = json.loads((HERE / "upgrade_comparison.json").read_text())
+    old_path = HERE.parent / "dsv41_a3_a5_prefill_1207/analysis.json"
+    assert hashlib.sha256(old_path.read_bytes()).hexdigest() == upgrade["old_analysis_sha256"]
+    assert [row["step"] for row in upgrade["old_windows"]] == [0, 1, 3, 4, 5, 6]
+    for record in upgrade["old_windows"]:
+        path = Path(f"/tmp/dsv41-p1207-20261207/analysis_cache/dp0_step{record['step']}.json.gz")
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == record["cache_sha256"]
+        assert record["shared_task_types"]["DynamicQuant"] == 40
+    upgrade_checks = 0
+    for n, rows in upgrade["tables"].items():
+        phase = next(p for p in upgrade["phases"] if p["window"] == n)
+        current = next(p for p in summary["phases"] if p["window"] == n)
+        assert abs(phase["a3_034_ms"] - current["a3_ms"]) < 1e-6
+        for field in ["a3_032_ms", "a3_034_ms", "change_ms", "a5_ms"]:
+            assert abs(sum(row[field] for row in rows) - phase[field]) < 1e-6
+            upgrade_checks += 1
     guard = json.loads(Path("/tmp/dsv41-p1208/runtime_guard.json").read_text())
     root = Path("/home/gengc/code/open_source/vllm/vllm-ascend")
     for name, digest in guard["files"].items():
@@ -77,6 +93,8 @@ def main():
         mega_shared_signatures_verified=shared,
         force_eplb_calls_verified=6400,
         additive_checks=summary["additive_checks"],
+        upgrade_additive_checks=upgrade_checks,
+        old_shared_quantization_accounted_once=True,
         background_tasks_excluded=True,
         runtime_modified=False,
         knowledge_service="unavailable: systemd_version_unsupported; local analysis used",
