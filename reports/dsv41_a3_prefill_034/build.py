@@ -19,7 +19,7 @@ def capability_section():
             f"<td>{html.escape(row['before'])}<br>→ {html.escape(row['after'])}</td>"
             f"<td><b>{html.escape(row['state'])}</b><br>{html.escape(row['enable'])}<br>{html.escape(row['evidence'])}</td></tr>"
         )
-    text += '</tbody></table></div><p><b>本轮Engram Gate位于layer1、14入口</b>（0起编号，即第2、15层）；每个Worker每步各一次，16Worker×3次共96个任务。结合Host提交关联和下一层Attention序号定位，并由模型循环中“先Engram、后layer”的源码确认。<a href="engram_layer_evidence.csv">逐任务证据</a>。</p><details><summary>哪些还没补齐，哪些不计新增融合</summary><ul>'
+    text += '</tbody></table></div><p><b>本轮Engram Gate位于layer1、14入口</b>（0起编号，即第2、15层）；每个Worker每步各一次，16Worker×3次共96个任务。结合Host提交关联和下一层Attention序号定位，并由模型循环中“先Engram、后layer”的源码确认。<a href="engram_layer_evidence.csv">逐任务证据</a>。</p><details><summary>TopK＋Map与强制均衡是什么关系</summary><p>EPLB规划决定专家如何放置及使用副本；每轮路由还需要在NPU把逻辑专家ID转换为物理专家槽位。融合的是TopK与这一步查表，不是把整个EPLB算法塞进算子。实际kernel名仍是MoeGatingTopKHash，需要看是否传入映射表才能判断。</p><p>enable_force_eplb会在路由结果后替换为确定性的均匀专家ID；它不等于构造EPLB映射状态。本轮1920次Gating的映射表输入均为空，因此未使用TopK＋Map融合，和可能开启强制均衡并不矛盾。<a href="gating_map_evidence.json">全部Worker计数及实参证据</a>。</p></details><details><summary>哪些还没补齐，哪些不计新增融合</summary><ul>'
     for row in d["not_new_or_not_observed"]:
         text += f"<li><b>{html.escape(row['name'])}</b>：{html.escape(row['status'])}</li>"
     text += '</ul><p>P与D使用同类模型路径时都可能受益，但本轮只确认P；D需新版本采集。A5专用精度／packed-cache接口不直接登记为A3已支持。没有同配置A/B收益数据。</p></details><p class="small">更新2026-12-08 · <a href="fusion_capabilities.json">结构化清单与来源</a> · <a href="https://github.com/vllm-project/vllm-ascend/pull/22911">EPLB融合路由扩展#22911</a>。固定0.34参考SHA仍不冒充nightly采集SHA。</p></section>'
