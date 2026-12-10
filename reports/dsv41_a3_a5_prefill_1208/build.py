@@ -12,6 +12,8 @@ import json
 import statistics
 from pathlib import Path
 
+from pipeline_report import render_pipeline
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 CACHE = Path("/tmp/dsv41-p1208/analysis_cache")
@@ -256,6 +258,20 @@ def main():
             tasks=["B13", "B14"],
         ),
     ]
+    plan.insert(
+        0,
+        dict(
+            priority=1,
+            title="KV Store保存尾部与下一步入口栅栏",
+            type="已定位框架依赖；设计最小改动",
+            evidence="A3 0.34的128个step边界均有保存等待；30.62ms边界中约29.03ms与主线程wait_for_previous_save重叠，28.21ms对应后端PUT。",
+            action="先拆保存就绪、PUT、批次done与下一步block复用；把无KV副作用的CPU准备提前。若减小栅栏粒度，须固定待保存block引用并只在实际冲突复用前等待；不能跳过handle_preemptions或直接删除wait。",
+            acceptance="同负载低开销A/B；保存完整且无block复用竞争，step间全流空档与整组吞吐同时改善，不能仅把等待挪到后面。",
+            tasks=["A06"],
+        ),
+    )
+    for index, item in enumerate(plan, 1):
+        item["priority"] = index
     save(HERE / "optimization_plan.json", plan)
     provenance = []
     for line in Path("/tmp/dsv41-p1208/archive_sha256.txt").read_text().splitlines():
@@ -316,7 +332,7 @@ def main():
         for i in [0, 2, 8, 14, 20, 39]
     )
     body = f"""<p class="small">更新 2026-12-08 · A3 0.32 → 0.34，保留A5对照 · 单位均为ms</p><h1>P侧升级0.34后的分模块耗时变化</h1>
-<nav><a href="../llm_service_optimization/index.html">优化主页</a><a href="#modules">前后20层</a><a href="#next">下一步</a><a href="#ranks">快慢DP</a><a href="../dsv41_a3_prefill_034/report.html#fusions">版本融合能力</a></nav>
+<nav><a href="../llm_service_optimization/index.html">优化主页</a><a href="#modules">前后20层</a><a href="#pipeline">step内外空档</a><a href="#next">下一步</a><a href="#ranks">快慢DP</a><a href="../dsv41_a3_prefill_034/report.html#fusions">版本融合能力</a></nav>
 <p><b>12K已打满，MegaMoE共享专家融合已生效。</b>本轮主要耗时在前20层；先处理首层前准备与Indexer引起的DP工作量差异。已有共享融合、Engram Gate与长度复用不再重复开发。</p>
 <section id="scope"><h2>比较条件</h2><div class="scroll"><table><tr><th>条件</th><th>A3 本轮</th><th>A5 配套样本</th></tr><tr><td>拓扑／精度</td><td>DP32×TP1／EP32；W8A8；投影含BF16路径，KV为BF16</td><td>DP8×TP1／EP8；MXFP4路由专家、FP8共享专家与投影、混合量化KV</td></tr><tr><td>前段query</td><td>12288；32DP×5步全部确认</td><td>11791；A3多4.2%</td></tr><tr><td>第20层／第21～39层query</td><td>128／128；本次主表为单请求</td><td>11791／768；本步6个请求</td></tr><tr><td>主表样本</td><td>159个B1 step均值；另1个B2尾窗215单列</td><td>沿用已核验的1个完整step</td></tr><tr><td>MegaMoE功能范围</td><td colspan="2">两边均含路由专家、共享专家及分发／合并；功能范围可对照。EP规模、精度、KV历史与后段工作量仍不同。</td></tr></table></div>
 <p class="small">B是本step实际请求数，不是配置的max-num-seqs；query是本step送进计算的位置数，不等于完整prompt长度。不能仅凭12K query确认实际历史KV长度一致。A3源码／镜像精确SHA未提供；源码链接均标为参考。<a href="summary.json">范围与校验数据</a></p></section>
@@ -328,6 +344,7 @@ def main():
 <section id="modules"><h2>前后20层各模块的升级变化</h2><p>每行直接对照旧A3、新A3及A5。按Device时间轴拆分，重叠只计一次；每列加总与上表对应阶段一致。</p><p><b>MoE专家行已统一口径：</b>0.32的MegaMoE、独立共享专家及其自身量化准备合并，0.34与A5则已融合在MegaMoE中；旧共享量化从Norm行移入，避免重复。变化列不是某个融合特性的净收益。</p>{module_html}
 <p><b>当前相对A5的前段差额：</b>MoE专家约211ms、Attention核心约129ms。HC、Attention核心都已有融合；硬件、精度与历史长度的影响仍需区分。A5本样本未执行Engram，这部分不是同功能速度差。</p><p class="small"><a href="upgrade_module_comparison.csv">0.32／0.34／A5全部阶段模块表CSV</a> · <a href="upgrade_phase_comparison.csv">分段变化CSV</a> · <a href="upgrade_comparison.json">归并口径及同DP复核</a> · <a href="task_proofs.csv">任务ID、shape与dtype证据</a></p></section>
 <details><summary>路由、其他任务和重叠分别是什么</summary><p>MoE路由与边界：路由打分MatMulV3、选专家MoeGatingTopKHash，以及Cast、mask、PadV3等准备；Dispatch／Combine已归入MoE专家行。其他布局与零散计算：TensorMove、GatherV3、边界处MatMulV2与ReduceMean等。跨模块重叠不是独立算子或额外等待；本轮前20层78.13ms中，约70.84ms来自Attention投影与KV／RoPE区间重叠，例如QuantBatchMatmulV3与ScatterNdUpdateSk跨流同时活动。</p></details>
+{render_pipeline(HERE)}
 <section id="next"><h2>下一步按框架优先排序</h2><p>顺序综合可处理的开销与改动层级；不是按占比机械排序，也不是预计可回收收益。</p><div class="scroll"><table><tr><th>优先项</th><th>本轮证据</th><th>具体做什么</th></tr>{plans_html}</table></div>
 <p class="small">Engram现成开关：<code>additional-config: multistream_engram_overlap=true</code>，A3默认不保证开启；需核对运行版本的V2接线与依赖。<a href="source_evidence.json">本地源码与0.34固定参考</a> · <a href="optimization_plan.json">验收条件与任务对应</a>。小优化另查DSpark上下文准备的提前提交与首次消费者依赖；其必要KV历史不能直接删除。</p></section>
 <details id="ranks"><summary>强制均衡已经生效，为什么仍有快慢DP</summary><p>每个DP每步40次get_force_eplb_topk，共6400次，直接确认走了强制专家路由。对齐依据还包括32rank共同的Mega结束边界（第0层跨rank结束跨度小于2ms）及轮次之间不重叠，不仅按本地step序号。</p><div class="scroll"><table><tr><th>层号</th><th>5轮Mega起跑跨度</th><th>5轮单rank Mega驻留范围</th></tr>{rank_html}</table></div><p>同层早到的rank通常在Mega中停留更久；融合算子的驻留包含通信与等待，不能全算成专家GEMM。前段Indexer工作量不同仍可能影响全组；记录实际Q/K、历史与候选模式后再决定调度策略。<a href="rank_rounds.csv">逐轮逐层数据</a></p></details>

@@ -1,6 +1,6 @@
 # P／D性能分析与当前优化计划
 
-更新：2026-12-08
+更新：2026-12-10
 
 - [最新P：0.34 MegaMoE与metadata复核](../dsv41_a3_prefill_034/report.html)
 - [最新D：实际B12分模块对照](../dsv41_a3_a5_pd_latest/report.html#decode)
@@ -8,7 +8,8 @@
 
 ## 当前投入
 
-- **首层前metadata与提交**（P · 框架）：本轮首层前110.02ms；完整prepare_attn已采到，Host均值60.08ms。查派生数组／producer依赖；21→2次repeat修复不重复做。 台账：A05。
+- **KV Store保存栅栏**（P · 框架）：A3 0.34边界30.62ms中，保存等待重叠29.03ms，后端PUT占28.21ms。提前无KV副作用的准备，设计按冲突block等待；不是直接删wait。 台账：A06。
+- **首层前metadata与提交**（P · 框架）：首层前任务空档85.09ms：DP padding同步31.91、Attention/replay准备47.67ms。复用派生数组／producer依赖，追同步最后到达者；旧repeat修复不重复做。 台账：A05。
 - **Indexer历史工作量与DP分发**（P · 框架）：强制专家均衡6400次已确认；前段Mega起跑仍差17～25ms。先补实际Q/K与历史，再改新请求分发／chunk预算。 台账：B04 / B05 / D10。
 - **Engram查表多流验收**（P · 现成能力）：Gate已融合；查表8.44ms尚未被同step计算掩盖。核对multistream_engram_overlap=true及V2接线，验收首消费者event与退休join。 台账：B12。
 - **图外提交、元数据与采样**（D · 框架）：沿用实际B12样本，拆提交／依赖与采集波动；检查已有采样融合命中，以完整step验收。 台账：A05 / B03。
