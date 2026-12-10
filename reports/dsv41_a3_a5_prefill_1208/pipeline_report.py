@@ -20,6 +20,7 @@ def render_pipeline(here: Path) -> str:
     src = data["proofs"]["source_references"]
     return f"""
 <section id="pipeline"><h2>step内外空档：A3 0.34与旧A5</h2>
+<p class="small">新增：<a href="../dsv41_a3_prefill_load_sync_1210/report.html">12月10日同步load实验与最新保存等待分析</a>；本节保留12月8日对照及四项概念。</p>
 <p><b>A3本轮仍暴露两条框架路径：step间等KV Store保存，step内首层前等DP同步和metadata准备。</b>这里使用12月8日的A3 0.34／MRV2，绝不是旧A3 0.32；A5为旧MRV1版本（用户记为0.27，精确采集SHA未知）。较新的版本仍可能有暴露等待，不能单凭版本号判断流水是否连续。</p>
 <div class="scroll"><table><tr><th>检查项／同一卡上统计</th><th>A3 0.34</th><th>旧A5</th><th>如何理解</th></tr>
 <tr><td>① step边界间隔均值</td><td>{a["transitions"]["signed_gap_ms"]["mean"]:.2f} ms<br>范围20.34～80.83</td><td>{b["transitions"]["signed_gap_ms"]["mean"]:.2f} ms<br>范围0.01～44.69</td><td>上一step最后任务结束→下一step首任务开始，尚未扣后台任务。</td></tr>
