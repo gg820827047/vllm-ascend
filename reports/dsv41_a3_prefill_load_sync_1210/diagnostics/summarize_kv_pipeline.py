@@ -310,11 +310,16 @@ def main():
         json.dumps([r for x in result for r in x["status"]], indent=2) + "\n"
     )
     observed = sorted({r["worker_dp"] for r in result if r["worker_dp"] is not None})
+    active = sorted({r["worker_dp"] for r in result if r["worker_dp"] is not None and r["executions"]})
+    padding = sorted({r["worker_dp"] for r in result if r["worker_dp"] is not None and r["status"]})
     expected = max((r["expected_dp"] for r in result), default=0)
     summary = dict(
         files=len(files),
         observed_worker_dp=observed,
         missing_worker_dp=sorted(set(range(expected)) - set(observed)),
+        active_worker_dp=active,
+        missing_active_worker_dp=sorted(set(range(expected)) - set(active)),
+        worker_dp_with_padding_records=padding,
         dropped=sum(r["dropped"] for r in result),
         malformed=sum(r["malformed"] for r in result),
         incomplete_spans=sum(r["incomplete"] for r in result),

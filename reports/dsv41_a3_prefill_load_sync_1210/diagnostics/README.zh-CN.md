@@ -36,7 +36,7 @@ touch /tmp/p-kv-diag/ENABLE
 
 然后开始同一轮压测。先跑20～30秒，保持当前load_async、并发、输入长度、路由等不变；第一轮可不打开Torch profiler。记录额外的CPU线程和日志开销仍可能扰动Host，建议与诊断关闭时对照，不承诺零开销。
 
-停止压测、待现有请求结束后，两台分别停止记录并打包：
+采20～30秒后，两台分别移除标记并打包；保留服务运行，让已开始的scope和后台写入退出，不必等整轮长请求结束：
 
 ```bash
 rm /tmp/p-kv-diag/ENABLE
@@ -45,6 +45,7 @@ tar -czf /tmp/p-kv-diag.tar.gz -C /tmp/p-kv-diag .
 ```
 
 两台包分别命名，避免覆盖。目录可以每轮换一个；不要混入旧轮次JSONL。
+采集首尾可能截到跨窗口的保存批次，汇总会标出不完整项；只比较链路完整的中间批次，不把窗口截断当成保存故障。
 
 ## 2. 需要回传什么
 
@@ -70,7 +71,7 @@ python3 tools/diagnostics/summarize_kv_pipeline.py \
 | `transfers.csv` | 实际backend GET／PUT入口、返回状态、字节数和KV组；不是按Device算子名猜测。 |
 | `lookups.csv`、`loads.csv` | 外部命中长度、需要分配长度，以及Worker的can_load／本地及外部cached长度。 |
 | `padding_status.json` | 原有CPU all-reduce的输入／结果、成员和进出时间，辅助核对同一轮。 |
-| `summary.json` | 缺失DP、丢记录、截断span等；有丢失时不能把缺少记录解释成没有调用。 |
+| `summary.json` | 区分只有启动文件的DP、真正采到执行的DP（active_worker_dp）及有padding记录的DP；另报丢记录／截断span。有丢失时不能把缺少记录解释成没有调用。 |
 
 ## 3. 如何读结果
 
