@@ -1,6 +1,6 @@
 # P／D性能分析与当前优化计划
 
-更新：2026-12-10
+更新：2026-12-11
 
 - [最新P：0.34 MegaMoE与metadata复核](../dsv41_a3_prefill_034/report.html)
 - [最新D：实际B12分模块对照](../dsv41_a3_a5_pd_latest/report.html#decode)
@@ -8,7 +8,7 @@
 
 ## 当前投入
 
-- **KV Store保存栅栏**（P · 框架）：1210同步load未采到真实GET，B1边界空档29.83→33.73ms。保存完成跨度几乎直接传到DP同步；先拆PUT／done尾部并做安全重叠，不直接删wait。 台账：A06。
+- **KV Store保存栅栏**（P · 框架）：0.34诊断补丁已备好：同配置拆保存排队、event等待、各组PUT及done／唤醒，再对齐DP同步到达；先定位再改重叠，不直接删wait。 台账：A06。
 - **首层前metadata与提交**（P · 框架）：1210 metadata Host已稍短，padding同步却更长。先追保存最晚者；619个准备任务继续做批内派生数组／producer依赖复用。 台账：A05。
 - **Indexer历史工作量与DP分发**（P · 框架）：强制专家均衡6400次已确认；前段Mega起跑仍差17～25ms。先补实际Q/K与历史，再改新请求分发／chunk预算。 台账：B04 / B05 / D10。
 - **Engram查表多流验收**（P · 现成能力）：1210查表均值9.79ms仍无同step重叠，Gate已存在。验收multistream_engram_overlap和V2接线、首消费者event及退休join。 台账：B12。

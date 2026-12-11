@@ -1,0 +1,1735 @@
+diff --git a/docs/source/user_guide/configuration/additional_config.md b/docs/source/user_guide/configuration/additional_config.md
+index 7d0dd2173725a691f06f62647b20a62e8f097697..8787240474985f17f7cc2737df3221c09e78c662 100644
+--- a/docs/source/user_guide/configuration/additional_config.md
++++ b/docs/source/user_guide/configuration/additional_config.md
+@@ -462,3 +462,14 @@ convolution allocates its output separately.
+ Small prefix match units can increase checkpoint traffic.
+ 
+ Validate correctness, quality and performance on the deployment hardware before deploying in production.
++
++## KV pipeline diagnostics
++
++`kv_pipeline_diagnostics` is an opt-in, temporary CPU diagnostic for the MRV2 whole-block AscendStore path. It correlates external lookup, save batches, readiness waits, backend I/O and existing DP padding coordination. It does not add device synchronization or collectives and is not a performance optimization. See [capture and interpretation](../../../../tools/diagnostics/README.kv_pipeline.zh-CN.md).
++
++| Name | Type | Default | Behavior |
++| --- | --- | --- | --- |
++| `output_dir` | `str` or `null` | `null` | Disabled when unset. With a directory configured, creating its `ENABLE` file arms recording. Remove the file to stop new root spans. |
++| `max_events` | positive `int` | `20000` | Per-process event budget. Full queues or exhausted budgets drop records and report loss rather than block execution. |
++
++The typed sub-config is declared on `AscendConfig`. Background file I/O and bounded queues reduce tracing disturbance but do not establish zero Host overhead. Compare with tracing disabled before interpreting performance changes.
+diff --git a/tests/ut/diagnostics/test_kv_pipeline_diagnostics.py b/tests/ut/diagnostics/test_kv_pipeline_diagnostics.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..00e748a07714d43b67cbed95446d64e99a5093db
+--- /dev/null
++++ b/tests/ut/diagnostics/test_kv_pipeline_diagnostics.py
+@@ -0,0 +1,406 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
++"""CPU-only tests: python -m unittest discover -s tests/ut/diagnostics."""
++
++from __future__ import annotations
++
++import ast
++import importlib.util
++import json
++import subprocess
++import sys
++import tempfile
++import threading
++import unittest
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import Mock
++
++ROOT = Path(__file__).resolve().parents[3]
++MODULE_PATH = ROOT / "vllm_ascend/observability/kv_pipeline_diagnostics.py"
++SPEC = importlib.util.spec_from_file_location("kv_pipeline_cpu_test", MODULE_PATH)
++diag = importlib.util.module_from_spec(SPEC)
++sys.modules[SPEC.name] = diag
++SPEC.loader.exec_module(diag)
++
++
++class DiagnosticsTest(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        self.directory = Path(self.tmp.name)
++        self.trace = diag.PipelineTrace(
++            diag.KVPipelineDiagnosticsConfig(str(self.directory)), role="worker", dp=2, tp=0
++        )
++        self.addCleanup(self.trace.close)
++
++    def rows(self):
++        self.trace.close()
++        return [json.loads(line) for line in self.trace.path.read_text().splitlines()]
++
++    def arm(self):
++        (self.directory / diag.ARM_FILE).touch()
++
++    def test_config_validation_and_disabled_factory(self):
++        with self.assertRaises(ValueError):
++            diag.KVPipelineDiagnosticsConfig(max_events=0)
++        with self.assertRaises(ValueError):
++            diag.KVPipelineDiagnosticsConfig(output_dir=42)
++        self.assertIsNone(diag.PipelineTrace.create(SimpleNamespace(additional_config={})))
++
++    def test_unarmed_scope_does_not_capture_work(self):
++        with self.trace.scope("not_armed"):
++            pass
++        self.assertFalse(any(r.get("phase") == "not_armed" for r in self.rows()))
++
++    def test_context_restores_after_failure(self):
++        self.arm()
++        error = RuntimeError("business failure")
++        with self.assertRaises(RuntimeError) as found, self.trace.scope("outer"), diag.phase("inner"):
++            raise error
++        self.assertIs(found.exception, error)
++        self.assertIsNone(diag._CONTEXT.get())
++        rows = self.rows()
++        outer = next(r for r in rows if r.get("phase") == "outer" and r["event"] == "begin")
++        inner = next(r for r in rows if r.get("phase") == "inner" and r["event"] == "begin")
++        self.assertEqual(inner["parent_span"], outer["span"])
++        self.assertEqual(
++            next(r for r in rows if r.get("phase") == "inner" and r["event"] == "end")["error"], "RuntimeError"
++        )
++
++    def test_device_tensor_values_are_never_read(self):
++        tensor = SimpleNamespace(shape=(4, 32), device=SimpleNamespace(type="npu"))
++        tensor.numel = Mock(side_effect=AssertionError("must not query device values"))
++        tensor.tolist = Mock(side_effect=AssertionError("must not copy device values"))
++        self.assertNotIn("values", diag.cpu_snapshot(tensor))
++        tensor.numel.assert_not_called()
++        tensor.tolist.assert_not_called()
++
++    def test_cpu_reduce_delegates_exactly_once_and_preserves_return(self):
++        self.arm()
++        tensor = SimpleNamespace(shape=(1,), device=SimpleNamespace(type="cpu"), numel=lambda: 1)
++        tensor.tolist = Mock(return_value=[12])
++        output = object()
++        original = Mock(return_value=output)
++        wrapped = diag.trace_cpu_all_reduce(original)
++        self.assertIs(diag.trace_cpu_all_reduce(wrapped), wrapped)
++        group = SimpleNamespace(unique_name="dp0", ranks=[0, 1], rank_in_group=0)
++        with self.trace.scope("execute_model"), diag.phase("dp_dispatch"):
++            self.assertIs(wrapped(group, tensor), output)
++        original.assert_called_once_with(group, tensor)
++        self.assertEqual(tensor.tolist.call_count, 2)
++        rows = self.rows()
++        self.assertEqual(sum(r.get("phase") == "cpu_all_reduce" and r["event"] == "begin" for r in rows), 1)
++
++    def test_backend_counts_bytes_without_keys_or_addresses_in_trace(self):
++        self.arm()
++        output = [True]
++        original = Mock(return_value=output)
++        wrapped = diag.trace_backend_io("put")(original)
++        backend = object()
++        with self.trace.scope("save_request"):
++            self.assertIs(wrapped(backend, ["SECRET_KV_KEY"], [[1234567]], [[4, 8]]), output)
++        original.assert_called_once_with(backend, ["SECRET_KV_KEY"], [[1234567]], [[4, 8]])
++        rows = self.rows()
++        event = next(r for r in rows if r.get("phase") == "backend_put" and r["event"] == "begin")
++        self.assertEqual((event["keys"], event["bytes"]), (1, 12))
++        self.assertNotIn("SECRET_KV_KEY", self.trace.path.read_text())
++        self.assertNotIn("1234567", self.trace.path.read_text())
++
++    def test_event_budget_is_bounded_and_reported(self):
++        self.arm()
++        sink = diag.PipelineTrace(
++            diag.KVPipelineDiagnosticsConfig(str(self.directory), max_events=4), role="worker", dp=3
++        )
++        self.addCleanup(sink.close)
++        with sink.scope("limited"):
++            for _ in range(10):
++                sink.emit("extra")
++        sink.close()
++        rows = [json.loads(line) for line in sink.path.read_text().splitlines()]
++        self.assertLessEqual(sum(r["event"] not in ("summary", "health") for r in rows), 4)
++        self.assertGreater(rows[-1]["dropped"], 0)
++
++    def test_enqueue_fence_and_runner_sample_link(self):
++        self.arm()
++        worker = SimpleNamespace(_kv_pipeline_trace=self.trace)
++        connector = SimpleNamespace(_connectors=[SimpleNamespace(connector_worker=worker)])
++        result = object()
++
++        class Runner:
++            vllm_config = SimpleNamespace(additional_config={"kv_pipeline_diagnostics": {"output_dir": "x"}})
++
++            @diag.trace_runner_phase(lambda: connector, "execute_model")
++            def execute_model(self, scheduler_output, dummy_run=False):
++                return result
++
++            @diag.trace_runner_phase(lambda: connector, "sample_tokens")
++            def sample_tokens(self):
++                self.batch = SimpleNamespace(done=threading.Event(), pipeline_diag_id=self.trace.next_id())
++                self.trace.emit("save_batch_enqueue", batch=self.batch.pipeline_diag_id, jobs=[])
++                return result
++
++        runner = Runner()
++        runner.trace = self.trace
++        scheduled = SimpleNamespace(num_scheduled_tokens={"private-request-id": 12})
++        self.assertIs(runner.execute_model(scheduled), result)
++        self.assertIs(runner.sample_tokens(), result)
++        rows = self.rows()
++        execution = next(r["execution"] for r in rows if r.get("phase") == "execute_model")
++        self.assertEqual(next(r["execution"] for r in rows if r["event"] == "save_batch_enqueue"), execution)
++        self.assertIsNone(runner._kv_pipeline_trace_context)
++        self.assertNotIn("private-request-id", self.trace.path.read_text())
++
++    def test_store_fence_keeps_original_wait(self):
++        self.arm()
++        batch = SimpleNamespace(done=threading.Event(), pipeline_diag_id=7)
++        batch.done.set()
++        worker = SimpleNamespace(_kv_pipeline_trace=self.trace, _previous_save_batch=batch)
++        original = Mock(return_value="same")
++        wrapped = diag.trace_save_wait(original)
++        self.assertEqual(wrapped(worker), "same")
++        original.assert_called_once_with(worker)
++        event = next(r for r in self.rows() if r.get("phase") == "save_fence_wait" and r["event"] == "begin")
++        self.assertTrue(event["already_done"])
++        self.assertEqual(event["batch"], 7)
++
++    def test_runner_exception_clears_pending_sample_context(self):
++        self.arm()
++        connector = SimpleNamespace(connector_worker=SimpleNamespace(_kv_pipeline_trace=self.trace))
++        error = RuntimeError("model failure")
++
++        class Runner:
++            vllm_config = SimpleNamespace(additional_config={"kv_pipeline_diagnostics": {"output_dir": "x"}})
++
++            @diag.trace_runner_phase(lambda: connector, "execute_model")
++            def execute_model(self, scheduler_output):
++                raise error
++
++        runner = Runner()
++        with self.assertRaises(RuntimeError) as found:
++            runner.execute_model(SimpleNamespace(num_scheduled_tokens={"r": 12}))
++        self.assertIs(found.exception, error)
++        self.assertIsNone(runner._kv_pipeline_trace_context)
++        self.assertIsNone(diag._CONTEXT.get())
++
++    def test_offline_summary_joins_save_generation_and_cpu_status(self):
++        self.arm()
++        req = SimpleNamespace(req_id="private", store_job_id=-4)
++        batch = SimpleNamespace(done=threading.Event(), pipeline_diag_id=17)
++        first = diag._TraceContext(self.trace, execution=100)
++        with self.trace.scope("sample_tokens", context=first):
++            self.trace.emit("save_batch_enqueue", batch=17, jobs=[diag.job_fields(req)])
++
++        sender = type("KVCacheStoreSendingThread", (), {})()
++        sender._kv_pipeline_trace = self.trace
++
++        @diag.trace_transfer_request
++        def handle(self, request):
++            if request is batch:
++                batch.done.set()
++                return
++            with diag.phase("save_event_wait"):
++                pass
++            with diag.phase("save_group_put", group=3):
++                diag.trace_backend_io("put")(lambda *args: [True])(object(), ["secret-key"], [[123]], [[4, 8]])
++
++        handle(sender, req)
++        second = diag._TraceContext(self.trace, execution=200)
++        with self.trace.scope("execute_model", context=second, scheduled_reqs=1, scheduled_tokens=12):
++            # The main wait starts before the sender signals its existing event.
++            with self.trace.scope("save_fence_wait", batch=17, already_done=False):
++                handle(sender, batch)
++            tensor = SimpleNamespace(
++                shape=(1,), device=SimpleNamespace(type="cpu"), numel=lambda: 1, tolist=lambda: [12]
++            )
++            group = SimpleNamespace(ranks=[0, 2], unique_name="dp", rank_in_group=1)
++            with diag.phase("dp_dispatch"):
++                diag.trace_cpu_all_reduce(lambda *args: tensor)(group, tensor)
++            with diag.phase("metadata_prepare"), diag.phase("replay_dp_sync"):
++                pass
++
++        scheduler = SimpleNamespace(_kv_pipeline_trace=self.trace, enable_lookup=True)
++        request = SimpleNamespace(request_id="private", prompt_token_ids=[1, 2])
++
++        @diag.trace_lookup
++        def lookup(self, request, local_computed):
++            self._kv_pipeline_trace.emit("lookup_hit", hit_tokens=128)
++            return 128, False
++
++        self.assertEqual(lookup(scheduler, request, 0), (128, False))
++        self.trace.close()
++        output = self.directory / "summary"
++        subprocess.run(
++            [
++                sys.executable,
++                str(ROOT / "tools/diagnostics/summarize_kv_pipeline.py"),
++                str(self.trace.path),
++                "--output",
++                str(output),
++            ],
++            check=True,
++            capture_output=True,
++            text=True,
++        )
++        import csv
++
++        def table(name):
++            with (output / (name + ".csv")).open() as stream:
++                return list(csv.DictReader(stream))
++
++        summary = json.loads((output / "summary.json").read_text())
++        self.assertEqual((summary["backend_put_calls"], summary["backend_get_calls"]), (1, 0))
++        self.assertEqual((summary["orphan_jobs"], summary["incomplete_spans"]), (0, 0))
++        job = table("jobs")[0]
++        self.assertEqual((job["batch"], job["execution"], job["put_bytes"], job["put_calls"]), ("17", "100", "12", "1"))
++        batch_row = table("batches")[0]
++        self.assertEqual(
++            (batch_row["enqueue_execution"], batch_row["fence_execution"], batch_row["complete"]),
++            ("100", "200", "True"),
++        )
++        self.assertGreaterEqual(float(batch_row["signal_to_main_return_ms"]), 0)
++        execution = table("executions")[0]
++        self.assertGreaterEqual(float(execution["save_exit_to_padding_enter_ms"]), 0)
++        self.assertGreaterEqual(float(execution["metadata_host_ms"]), float(execution["replay_sync_host_ms"]))
++        self.assertEqual(table("transfers")[0]["group"], "3")
++        hit = table("lookups")[0]
++        self.assertEqual((hit["hit_tokens"], hit["external_to_allocate"]), ("128", "128"))
++        status = json.loads((output / "padding_status.json").read_text())[0]
++        self.assertEqual(status["output"]["values"], [12])
++
++    def test_unarmed_background_request_does_not_bypass_gate(self):
++        sender = SimpleNamespace(_kv_pipeline_trace=self.trace)
++        request = SimpleNamespace(req_id="hidden", store_job_id=-1)
++        original = Mock(return_value="unchanged")
++        self.assertEqual(diag.trace_transfer_request(original)(sender, request), "unchanged")
++        original.assert_called_once_with(sender, request)
++        self.assertFalse(any(r.get("phase") in ("save_request", "load_request") for r in self.rows()))
++
++    def test_load_plan_and_real_get_result_are_distinct(self):
++        worker = SimpleNamespace(_kv_pipeline_trace=self.trace, load_async=False)
++        backend_get = Mock(return_value=[0, -1])
++
++        @diag.trace_store_load
++        def load(self, metadata):
++            return diag.trace_backend_io("get")(backend_get)(object(), ["k1", "k2"], [[1], [2]], [[8], [8]])
++
++        # Without the marker, the wrapper must not even inspect load metadata.
++        self.assertEqual(load(worker, object()), [0, -1])
++        self.arm()
++        metadata = SimpleNamespace(
++            requests=[
++                SimpleNamespace(req_id="r1", load_spec=None),
++                SimpleNamespace(
++                    req_id="r2",
++                    load_spec=SimpleNamespace(can_load=True, kvpool_cached_tokens=128, vllm_cached_tokens=0),
++                ),
++            ]
++        )
++        self.assertEqual(load(worker, metadata), [0, -1])
++        self.assertEqual(backend_get.call_count, 2)
++        rows = self.rows()
++        plans = next(r["plans"] for r in rows if r["event"] == "begin" and r.get("phase") == "store_load")
++        self.assertFalse(plans[0]["can_load"])
++        self.assertEqual(plans[1]["external_cached"], 128)
++        calls = [r for r in rows if r["event"] == "begin" and r.get("phase") == "backend_get"]
++        self.assertEqual(len(calls), 1)
++        self.assertEqual(calls[0]["bytes"], 16)
++        result = next(r for r in rows if r["event"] == "backend_io_result")
++        self.assertEqual((result["operation"], result["success_keys"], result["result_count"]), ("get", 1, 2))
++
++    def test_typed_config_accepts_nested_json_and_rejects_bad_values(self):
++        try:
++            from pydantic import ConfigDict, TypeAdapter
++            from pydantic.dataclasses import dataclass
++        except ImportError:
++            self.skipTest("pydantic not installed")
++
++        @dataclass(config=ConfigDict(extra="forbid"))
++        class Parent:
++            kv_pipeline_diagnostics: diag.KVPipelineDiagnosticsConfig
++
++        adapter = TypeAdapter(Parent)
++        parsed = adapter.validate_python({"kv_pipeline_diagnostics": {"output_dir": "/tmp/diag", "max_events": 16}})
++        self.assertIsInstance(parsed.kv_pipeline_diagnostics, diag.KVPipelineDiagnosticsConfig)
++        self.assertEqual(parsed.kv_pipeline_diagnostics.max_events, 16)
++        with self.assertRaises(ValueError):
++            adapter.validate_python({"kv_pipeline_diagnostics": {"max_events": 0}})
++
++    def test_actual_save_enqueue_keeps_fifo_and_correlates_jobs(self):
++        self.arm()
++        source = ROOT / "vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py"
++        tree = ast.parse(source.read_text())
++        sending = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "KVCacheStoreSendingThread")
++        function = next(n for n in sending.body if isinstance(n, ast.FunctionDef) and n.name == "add_save_batch")
++
++        class Batch:
++            def __init__(self):
++                self.done = threading.Event()
++                self.pipeline_diag_id = None
++
++        module = ast.Module(
++            body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), function],
++            type_ignores=[],
++        )
++        namespace = dict(KVCacheStoreBatch=Batch, job_fields=diag.job_fields)
++        exec(compile(ast.fix_missing_locations(module), str(source), "exec"), namespace)
++        import queue
++
++        jobs = [SimpleNamespace(req_id="r1", store_job_id=None), SimpleNamespace(req_id="r2", store_job_id=None)]
++
++        def register(request):
++            request.store_job_id = -jobs.index(request) - 1
++
++        sender = SimpleNamespace(
++            _request_submit_lock=threading.Lock(),
++            _stopping=threading.Event(),
++            _fatal_error=None,
++            add_stored_request=register,
++            request_queue=queue.Queue(),
++            _kv_pipeline_trace=self.trace,
++        )
++        batch = namespace["add_save_batch"](sender, jobs)
++        self.assertIs(sender.request_queue.get_nowait(), jobs[0])
++        self.assertIs(sender.request_queue.get_nowait(), jobs[1])
++        self.assertIs(sender.request_queue.get_nowait(), batch)
++        self.assertFalse(batch.done.is_set())
++        row = next(r for r in self.rows() if r["event"] == "save_batch_enqueue")
++        self.assertEqual(row["batch"], batch.pipeline_diag_id)
++        self.assertEqual([j["job"] for j in row["jobs"]], [-1, -2])
++
++    def test_backend_exception_identity_and_unknown_sizes(self):
++        self.arm()
++        error = RuntimeError("transport")
++        original = Mock(side_effect=error)
++        with self.assertRaises(RuntimeError) as found, self.trace.scope("save_request"):
++            diag.trace_backend_io("put")(original)(object(), ["k"], [[3]], None)
++        self.assertIs(found.exception, error)
++        self.assertEqual(original.call_count, 1)
++
++    def test_existing_device_event_sync_call_count_is_unchanged(self):
++        relative = "vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py"
++        before = subprocess.check_output(
++            ["git", "show", "852d739ceb2ca83982bce2dddd9751fe5fe3d1c5:" + relative], cwd=ROOT, text=True
++        )
++        after = (ROOT / relative).read_text()
++
++        def count(source):
++            return sum(
++                isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "synchronize"
++                for n in ast.walk(ast.parse(source))
++            )
++
++        self.assertEqual(count(before), count(after))
++        helper = ast.parse(MODULE_PATH.read_text())
++        self.assertFalse(
++            any(
++                isinstance(n, ast.Call)
++                and isinstance(n.func, ast.Attribute)
++                and n.func.attr in ("synchronize", "item", "cpu", "npu")
++                for n in ast.walk(helper)
++            )
++        )
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/diagnostics/README.kv_pipeline.zh-CN.md b/tools/diagnostics/README.kv_pipeline.zh-CN.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..17abb2476bf0f8be4f75c8630b9b74d574b8fa8f
+--- /dev/null
++++ b/tools/diagnostics/README.kv_pipeline.zh-CN.md
+@@ -0,0 +1,98 @@
++# 0.34 P侧：KV保存与DP同步诊断补丁
++
++这是诊断补丁，默认关闭；没有修复保存等待，也没有宣称性能收益。目标是本次0.34／MRV2／TP1／PCP1、整块AscendStore＋Mooncake、eager的P侧。固定参考基线为`852d739ceb2ca83982bce2dddd9751fe5fe3d1c5`，不是用户采集镜像的精确SHA。
++
++## 1. 应用和启用
++
++在两台P的容器中，先记录Ascend及Core版本，然后校验补丁。使用实际运行源码目录；此前栈为`/vllm-workspace/vllm-ascend`。
++
++```bash
++git -C /vllm-workspace/vllm-ascend rev-parse HEAD
++git -C /vllm-workspace/vllm rev-parse HEAD
++cd /vllm-workspace/vllm-ascend
++git apply --check /path/to/kv-pipeline-034.patch
++git apply /path/to/kv-pipeline-034.patch
++```
++
++有冲突就保留`--check`输出，不要强制覆盖或重置运行分支。补丁仅改Python，不改csrc／CANN算子，不需要重编whl；需要重启两台P服务，让新Worker加载修改。若实际导入的是site-packages里的wheel，先核对运行源码路径，改另一个checkout不会生效。
++
++将下面字段**合并进原有additional-config**，保留fused3、EPLB等原配置：
++
++```json
++{
++  "kv_pipeline_diagnostics": {
++    "output_dir": "/tmp/p-kv-diag",
++    "max_events": 20000
++  }
++}
++```
++
++服务Ready后，两台P分别执行：
++
++```bash
++mkdir -p /tmp/p-kv-diag
++touch /tmp/p-kv-diag/ENABLE
++```
++
++然后开始同一轮压测。先跑20～30秒，保持当前load_async、并发、输入长度、路由等不变；第一轮可不打开Torch profiler。记录额外的CPU线程和日志开销仍可能扰动Host，建议与诊断关闭时对照，不承诺零开销。
++
++停止压测、待现有请求结束后，两台分别停止记录并打包：
++
++```bash
++rm /tmp/p-kv-diag/ENABLE
++sleep 2
++tar -czf /tmp/p-kv-diag.tar.gz -C /tmp/p-kv-diag .
++```
++
++两台包分别命名，避免覆盖。目录可以每轮换一个；不要混入旧轮次JSONL。
++
++## 2. 需要回传什么
++
++- 两台P各自的JSONL包，覆盖DP0～31的scheduler和worker。新补丁不依赖每个rank导出完整Torch profiler。
++- 两台启动日志，以及上面的两个git SHA；有本轮代码diff也一起保留。
++- 同一轮压测的输入长度、并发和大致起止时间；不需要上传prompt内容。
++
++可在有源码的机器离线汇总，无需NPU：
++
++```bash
++python3 tools/diagnostics/summarize_kv_pipeline.py \
++  /path/to/unpacked-p10 /path/to/unpacked-p11 \
++  --output /tmp/kv-pipeline-summary
++```
++
++输出：
++
++| 文件 | 用途 |
++| --- | --- |
++| `executions.csv` | 每个本地执行的保存等待、padding同步、metadata与replay同步；不要把嵌套项相加。 |
++| `batches.csv` | 保存代次：从哪步入队、哪步等待、PUT耗时和字节数、PUT后收尾及signal→主线程返回。 |
++| `jobs.csv` | 单个保存请求在队列里的等待、原有设备event等待、PUT量与耗时。 |
++| `transfers.csv` | 实际backend GET／PUT入口、返回状态、字节数和KV组；不是按Device算子名猜测。 |
++| `lookups.csv`、`loads.csv` | 外部命中长度、需要分配长度，以及Worker的can_load／本地及外部cached长度。 |
++| `padding_status.json` | 原有CPU all-reduce的输入／结果、成员和进出时间，辅助核对同一轮。 |
++| `summary.json` | 缺失DP、丢记录、截断span等；有丢失时不能把缺少记录解释成没有调用。 |
++
++## 3. 如何读结果
++
++先找保存完成最晚的可见rank，再沿`save_batch_enqueue → save_request → save_event_wait → backend_put → save_batch_signal → save_fence_wait结束 → cpu_all_reduce`看差异在哪形成。
++
++- 队列等待长：查保存线程积压或CPU调度。
++- 原有event等待长：数据尚未就绪；不是网络PUT本身慢。
++- 相同组／相近字节数的PUT仍明显不同：查后端、CPU、网络；不同字节数时先按工作量比较。
++- 最后PUT结束到批次signal长：查KV事件／收尾和线程调度。
++- signal到主线程返回长：检查CPU唤醒调度。只有主线程确实跨过signal等待时才计算该列，已经done的快速返回不拿来解释唤醒。
++
++`cpu_all_reduce`是padding状态协调；`replay_dp_sync`是另一处replay协调。两者分别记录，且replay同步已包含在metadata父scope中。
++
++不要将约900ms的Host保存等待直接算成Device空档，大部分可能与上一轮计算重叠。要定量核实Device空档和优化收益，再补同条件的小段profiling。不同机器的wall clock需校准，不能仅按本地execution编号对齐全组collective。
++
++## 4. 边界、开销和回滚
++
++- 不新增`Event.synchronize`、`torch.npu.synchronize`或collective；只包围已有调用，返回值和异常继续透传。
++- CPU all-reduce只记录小CPU tensor，绝不对NPU tensor执行`.tolist()`、`.cpu()`或`.item()`。
++- 宏观阶段记录，不逐层打印。有上限的非阻塞队列由后台线程写JSONL；满队列／达到预算会丢记录并报告，不阻塞Worker等日志。
++- 请求ID哈希化，不记录token IDs、prompt、缓存keys或HBM地址。
++- 当前没有NPU正确性／性能实测。已有CPU测试检查调用透传、FIFO、配置、采集开关及无新增设备同步。
++- 临时诊断结束后删除additional-config中的`kv_pipeline_diagnostics`并重启P；需要完全回滚时在停服后执行`git apply -R /path/to/kv-pipeline-034.patch`。
++
++补丁中的CPU协调包装是临时诊断接线，完成保存尾部定位后应移除；不是更换Gloo/HCCL算法，也不是删除KV安全栅栏。
+diff --git a/tools/diagnostics/summarize_kv_pipeline.py b/tools/diagnostics/summarize_kv_pipeline.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..59a710bbe376b3f0c2be8dd9b1091f49368a3260
+--- /dev/null
++++ b/tools/diagnostics/summarize_kv_pipeline.py
+@@ -0,0 +1,338 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
++"""Join local execution, save generation and request/job IDs without NPU access."""
++
++from __future__ import annotations
++
++import argparse
++import collections
++import csv
++import json
++from pathlib import Path
++
++
++def elapsed(begin, end):
++    return (end["mono_ns"] - begin["mono_ns"]) / 1e6
++
++
++def save_csv(path, rows):
++    if not rows:
++        path.write_text("")
++        return
++    fields = list(dict.fromkeys(key for row in rows for key in row))
++    with path.open("w", newline="", encoding="utf-8") as output:
++        writer = csv.DictWriter(output, fieldnames=fields, lineterminator="\n")
++        writer.writeheader()
++        writer.writerows(rows)
++
++
++def analyze_file(path):
++    """Join one process by span parentage and FIFO save-job ownership.
++
++    Each worker has its own ID namespace. Keep nested phases separate, and
++    report incomplete records rather than guessing cross-rank step alignment.
++    """
++    rows, malformed = [], 0
++    for line in path.read_text(errors="replace").splitlines():
++        try:
++            row = json.loads(line)
++            if not isinstance(row, dict) or "event" not in row:
++                raise ValueError("not a trace record")
++            rows.append(row)
++        except (ValueError, TypeError):
++            malformed += 1
++    if not rows:
++        return dict(
++            malformed=malformed,
++            worker_dp=None,
++            expected_dp=0,
++            dropped=0,
++            executions=[],
++            batches=[],
++            jobs=[],
++            lookups=[],
++            status=[],
++            transfers=[],
++            loads=[],
++            incomplete=0,
++            orphan_jobs=0,
++        )
++    session = next((r for r in rows if r["event"] == "session"), rows[0])
++    identity = {key: session.get(key) for key in ["host", "pid", "role", "dp", "tp", "pcp"]}
++    identity["file"] = path.name
++    begins = {r["span"]: r for r in rows if r["event"] == "begin"}
++    ends = {r["span"]: r for r in rows if r["event"] == "end"}
++    spans = {
++        key: dict(begin=begin, end=ends[key], ms=elapsed(begin, ends[key]))
++        for key, begin in begins.items()
++        if key in ends
++    }
++    by_execution = collections.defaultdict(list)
++    children_by_parent = collections.defaultdict(list)
++    events_by_parent = collections.defaultdict(list)
++    for row in rows:
++        events_by_parent[row.get("parent")].append(row)
++    for span in spans.values():
++        by_execution[span["begin"].get("execution")].append(span)
++        children_by_parent[span["begin"].get("parent_span")].append(span)
++
++    def descendants(parent):
++        pending, result, seen = [parent], [], set()
++        while pending:
++            current = pending.pop()
++            if current in seen:
++                continue
++            seen.add(current)
++            children = children_by_parent[current]
++            result.extend(children)
++            pending.extend(s["begin"]["span"] for s in children)
++        return result
++
++    def descendant(span, parent):
++        seen = set()
++        current = span["begin"].get("parent_span")
++        while current is not None and current not in seen:
++            if current == parent:
++                return True
++            seen.add(current)
++            current = begins.get(current, {}).get("parent_span")
++        return False
++
++    enqueues = [r for r in rows if r["event"] == "save_batch_enqueue"]
++    owners = collections.defaultdict(collections.deque)
++    for event in sorted(enqueues, key=lambda r: r["mono_ns"]):
++        for job in event["jobs"]:
++            owners[job["request"], job["job"]].append(event)
++    jobs, batch_jobs = [], collections.defaultdict(list)
++    orphan_jobs = 0
++    for key, span in sorted(spans.items(), key=lambda item: item[1]["begin"]["mono_ns"]):
++        begin = span["begin"]
++        if begin["phase"] != "save_request":
++            continue
++        queue = owners[begin["request"], begin["job"]]
++        event = queue.popleft() if queue and queue[0]["mono_ns"] <= begin["mono_ns"] else None
++        if event is None:
++            orphan_jobs += 1
++        children = descendants(key)
++        puts = [s for s in children if s["begin"]["phase"] == "backend_put"]
++        waits = [s for s in children if s["begin"]["phase"] == "save_event_wait"]
++        row = dict(
++            **identity,
++            request=begin["request"],
++            job=begin["job"],
++            batch=event["batch"] if event else None,
++            execution=event.get("execution") if event else None,
++            queue_ms=elapsed(event, begin) if event else None,
++            request_host_ms=span["ms"],
++            event_wait_ms=sum(s["ms"] for s in waits),
++            put_calls=len(puts),
++            put_ms=sum(s["ms"] for s in puts),
++            put_bytes=sum(s["begin"].get("bytes") or 0 for s in puts),
++            keys=sum(s["begin"].get("keys", 0) for s in puts),
++            put_last_end_mono=max((s["end"]["mono_ns"] for s in puts), default=None),
++            error=span["end"].get("error"),
++        )
++        jobs.append(row)
++        if event:
++            batch_jobs[event["batch"]].append(row)
++    signals = {s["begin"].get("batch"): s for s in spans.values() if s["begin"]["phase"] == "save_batch_signal"}
++    fences = {s["begin"].get("batch"): s for s in spans.values() if s["begin"]["phase"] == "save_fence_wait"}
++    batches = []
++    for event in enqueues:
++        batch = event["batch"]
++        jj = batch_jobs[batch]
++        signal, fence = signals.get(batch), fences.get(batch)
++        last_put = max((j["put_last_end_mono"] for j in jj if j["put_last_end_mono"] is not None), default=None)
++        wake_ms = None
++        if signal and fence and fence["begin"]["mono_ns"] <= signal["begin"]["mono_ns"] <= fence["end"]["mono_ns"]:
++            wake_ms = elapsed(signal["begin"], fence["end"])
++        batches.append(
++            dict(
++                **identity,
++                batch=batch,
++                enqueue_execution=event.get("execution"),
++                fence_execution=fence["begin"].get("execution") if fence else None,
++                expected_jobs=len(event["jobs"]),
++                observed_jobs=len(jj),
++                queue_max_ms=max((j["queue_ms"] for j in jj), default=None),
++                event_wait_ms=sum(j["event_wait_ms"] for j in jj),
++                put_ms=sum(j["put_ms"] for j in jj),
++                put_bytes=sum(j["put_bytes"] for j in jj),
++                put_calls=sum(j["put_calls"] for j in jj),
++                put_to_signal_ms=(signal["begin"]["mono_ns"] - last_put) / 1e6 if signal and last_put else None,
++                fence_wait_ms=fence["ms"] if fence else None,
++                signal_to_main_return_ms=wake_ms,
++                complete=bool(signal and len(jj) == len(event["jobs"])),
++            )
++        )
++    executions, status = [], []
++    for key, span in spans.items():
++        begin = span["begin"]
++        if begin["phase"] != "execute_model":
++            continue
++        execution = begin["execution"]
++        selected = by_execution[execution]
++        dispatch_ids = {s["begin"]["span"] for s in selected if s["begin"]["phase"] == "dp_dispatch"}
++        reductions = [
++            s
++            for s in selected
++            if s["begin"]["phase"] == "cpu_all_reduce" and any(descendant(s, i) for i in dispatch_ids)
++        ]
++        waits = [s for s in selected if s["begin"]["phase"] == "save_fence_wait"]
++        first_reduce = min((s["begin"]["mono_ns"] for s in reductions), default=None)
++        last_wait = max((s["end"]["mono_ns"] for s in waits), default=None)
++        executions.append(
++            dict(
++                **identity,
++                execution=execution,
++                dummy=begin.get("dummy"),
++                profile=begin.get("profile"),
++                scheduled_reqs=begin.get("scheduled_reqs"),
++                scheduled_tokens=begin.get("scheduled_tokens"),
++                execute_host_ms=span["ms"],
++                sample_host_ms=sum(s["ms"] for s in selected if s["begin"]["phase"] == "sample_tokens"),
++                save_fence_ms=sum(s["ms"] for s in waits),
++                padding_cpu_reduce_ms=sum(s["ms"] for s in reductions),
++                dispatch_host_ms=sum(s["ms"] for s in selected if s["begin"]["phase"] == "dp_dispatch"),
++                metadata_host_ms=sum(s["ms"] for s in selected if s["begin"]["phase"] == "metadata_prepare"),
++                replay_sync_host_ms=sum(s["ms"] for s in selected if s["begin"]["phase"] == "replay_dp_sync"),
++                save_exit_to_padding_enter_ms=(first_reduce - last_wait) / 1e6
++                if first_reduce is not None and last_wait is not None
++                else None,
++            )
++        )
++        for reduction in reductions:
++            b = reduction["begin"]
++            result = next(
++                (r.get("output") for r in events_by_parent[b["span"]] if r["event"] == "cpu_reduce_result"), None
++            )
++            status.append(
++                dict(
++                    **identity,
++                    execution=execution,
++                    enter_wall_ns=b["wall_ns"],
++                    exit_wall_ns=reduction["end"]["wall_ns"],
++                    members=b.get("members"),
++                    input=b.get("input"),
++                    output=result,
++                )
++            )
++    lookups = []
++    for key, span in spans.items():
++        b = span["begin"]
++        if b["phase"] == "external_lookup":
++            events = events_by_parent[key]
++            hit = next((r.get("hit_tokens") for r in events if r["event"] == "lookup_hit"), None)
++            result = next((r for r in events if r["event"] == "lookup_result"), {})
++            lookups.append(
++                dict(
++                    **identity,
++                    request=b.get("request"),
++                    lookup_ms=span["ms"],
++                    enabled=b.get("lookup_enabled"),
++                    local_computed=b.get("local_computed"),
++                    hit_tokens=hit,
++                    external_to_allocate=result.get("external_to_allocate"),
++                    load_async=result.get("load_async"),
++                )
++            )
++    transfers, loads = [], []
++    for span_id, span in spans.items():
++        b = span["begin"]
++        if b["phase"] in ("backend_get", "backend_put"):
++            group = None
++            parent = b.get("parent_span")
++            seen = set()
++            while parent is not None and parent not in seen:
++                seen.add(parent)
++                ancestor = begins.get(parent, {})
++                if ancestor.get("phase") == "save_group_put":
++                    group = ancestor.get("group")
++                    break
++                parent = ancestor.get("parent_span")
++            result = next((r for r in events_by_parent[span_id] if r["event"] == "backend_io_result"), {})
++            transfers.append(
++                dict(
++                    **identity,
++                    execution=b.get("execution"),
++                    request=b.get("request"),
++                    job=b.get("job"),
++                    operation=b["phase"],
++                    group=group,
++                    keys=b.get("keys"),
++                    bytes=b.get("bytes"),
++                    host_ms=span["ms"],
++                    returned_none=result.get("returned_none"),
++                    success_keys=result.get("success_keys"),
++                    error=span["end"].get("error"),
++                )
++            )
++        if b["phase"] == "store_load":
++            for plan in b.get("plans") or [{}]:
++                loads.append(
++                    dict(
++                        **identity,
++                        execution=b.get("execution"),
++                        requests=b.get("requests"),
++                        load_async=b.get("load_async"),
++                        **plan,
++                    )
++                )
++    return dict(
++        executions=executions,
++        batches=batches,
++        jobs=jobs,
++        lookups=lookups,
++        status=status,
++        transfers=transfers,
++        loads=loads,
++        worker_dp=session.get("dp") if session.get("role") == "worker" else None,
++        expected_dp=session.get("dp_size", 0),
++        malformed=malformed,
++        dropped=max((r.get("dropped", 0) for r in rows), default=0),
++        incomplete=len(set(begins) - set(ends)),
++        orphan_jobs=orphan_jobs,
++    )
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("paths", type=Path, nargs="+")
++    parser.add_argument("--output", type=Path, required=True)
++    args = parser.parse_args()
++    files = sorted({p.resolve() for item in args.paths for p in ([item] if item.is_file() else item.rglob("*.jsonl"))})
++    result = [analyze_file(p) for p in files]
++    args.output.mkdir(parents=True, exist_ok=True)
++    for key in ["executions", "batches", "jobs", "lookups", "transfers", "loads"]:
++        save_csv(args.output / (key + ".csv"), [r for x in result for r in x[key]])
++    (args.output / "padding_status.json").write_text(
++        json.dumps([r for x in result for r in x["status"]], indent=2) + "\n"
++    )
++    observed = sorted({r["worker_dp"] for r in result if r["worker_dp"] is not None})
++    expected = max((r["expected_dp"] for r in result), default=0)
++    summary = dict(
++        files=len(files),
++        observed_worker_dp=observed,
++        missing_worker_dp=sorted(set(range(expected)) - set(observed)),
++        dropped=sum(r["dropped"] for r in result),
++        malformed=sum(r["malformed"] for r in result),
++        incomplete_spans=sum(r["incomplete"] for r in result),
++        orphan_jobs=sum(r["orphan_jobs"] for r in result),
++        execution_rows=sum(len(r["executions"]) for r in result),
++        batch_rows=sum(len(r["batches"]) for r in result),
++        backend_get_calls=sum(sum(t["operation"] == "backend_get" for t in r["transfers"]) for r in result),
++        backend_put_calls=sum(sum(t["operation"] == "backend_put" for t in r["transfers"]) for r in result),
++        limits=[
++            "Host phase durations are not Device idle gaps.",
++            "Replay synchronization is nested in metadata; do not add nested durations.",
++            "Local execution counters alone do not align collective rounds across ranks.",
++            "Cross-host wall times require clock alignment; monotonic times are process-local across hosts.",
++        ],
++    )
++    (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
++    print(json.dumps(summary, ensure_ascii=False, indent=2))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/vllm_ascend/ascend_config.py b/vllm_ascend/ascend_config.py
+index 08e0a9ef9ce049fdb686d65706fa331409b8cf76..1e2116b15141aa85b1a36a1816b886c2580cf08a 100644
+--- a/vllm_ascend/ascend_config.py
++++ b/vllm_ascend/ascend_config.py
+@@ -36,6 +36,7 @@ from vllm_ascend.device.device_config import is_950
+ from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
+ from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
+ from vllm_ascend.kv_trace.kv_trace_config import KVTraceConfig
++from vllm_ascend.observability.kv_pipeline_diagnostics import KVPipelineDiagnosticsConfig
+ 
+ if TYPE_CHECKING:
+     from vllm.config import VllmConfig
+@@ -730,6 +731,9 @@ class AscendConfig:
+     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
+ 
+     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
++    kv_pipeline_diagnostics: KVPipelineDiagnosticsConfig = dataclasses.field(
++        default_factory=KVPipelineDiagnosticsConfig
++    )
+     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
+     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
+     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
+index 1cf6d4b1112d489518d32d77c42716ae563f44ed..556a9c4f7c24cd30bf9e350d6cf797e8454dbfc7 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
+@@ -36,6 +36,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
+ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import get_sharded_mamba_group_ids
+ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+ from vllm_ascend.distributed.parallel_state import get_global_rank
++from vllm_ascend.observability.kv_pipeline_diagnostics import trace_backend_io
+ 
+ DEFAULT_GLOBAL_SEGMENT_SIZE = 1073741824  # 1.0 GiB
+ DEFAULT_LOCAL_BUFFER_SIZE = 1073741824  # 1.0 GiB
+@@ -760,6 +761,7 @@ class MooncakeBackend(Backend):
+             raise RuntimeError("Mooncake client does not support batch_get_session_end")
+         return int(method(keys))
+ 
++    @trace_backend_io("put")
+     def put(
+         self,
+         keys: list[str],
+@@ -803,6 +805,7 @@ class MooncakeBackend(Backend):
+                 logger.warning("First DSV4(compress) request failure is expected. This is normal behavior.")
+             return False
+ 
++    @trace_backend_io("get")
+     def get(
+         self,
+         keys: list[str],
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py
+index 934f9a5eab8e91d8f9b37356bd8a1739f74ab9b4..e989368a0e3e5541e39384ae0c3124f4579890b8 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py
+@@ -24,6 +24,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+     block_hash_to_str,
+     get_block_hashes,
+ )
++from vllm_ascend.observability.kv_pipeline_diagnostics import PipelineTrace, job_fields, phase, trace_transfer_request
+ 
+ _TRANSFER_SHUTDOWN_POLL_S = 0.1
+ 
+@@ -495,6 +496,7 @@ class KVCacheStoreBatch:
+ 
+     def __init__(self) -> None:
+         self.done = threading.Event()
++        self.pipeline_diag_id: int | None = None
+ 
+ 
+ class _WholeBlockKVTransferThread(KVTransferThread):
+@@ -528,6 +530,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
+         worker: Any = None,
+         sharded_mamba_group_ids: set[int] | None = None,
+         host_memory_group_ids: frozenset[int] = frozenset(),
++        pipeline_trace: PipelineTrace | None = None,
+     ):
+         super().__init__(
+             m_store,
+@@ -540,6 +543,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
+             name="KVCacheSendingThread",
+         )
+         self.host_memory_group_ids = host_memory_group_ids
++        self._kv_pipeline_trace = pipeline_trace
+         self.pcp_rank = pcp_rank
+         self.pcp_size = pcp_size
+         self.put_step = put_step
+@@ -635,6 +639,14 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
+                 return save_batch
+             for request in requests:
+                 self.add_stored_request(request)
++            trace = getattr(self, "_kv_pipeline_trace", None)
++            if trace is not None:
++                save_batch.pipeline_diag_id = trace.next_id()
++                trace.emit(
++                    "save_batch_enqueue",
++                    batch=save_batch.pipeline_diag_id,
++                    jobs=[job_fields(request) for request in requests],
++                )
+             for request in requests:
+                 self.request_queue.put(request)
+             self.request_queue.put(save_batch)
+@@ -768,6 +780,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
+             finish_failed_request(queued_request)
+             self.request_queue.task_done()
+ 
++    @trace_transfer_request
+     def _handle_request(self, req_meta: ReqMeta | KVCacheStoreBatch):
+         if isinstance(req_meta, KVCacheStoreBatch):
+             req_meta.done.set()
+@@ -829,7 +842,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
+         # A boundary value is a complete physical page/checkpoint, keyed by
+         # its logical hash boundary. Never slice a head-major page by bytes.
+         if current_event is not None:
+-            current_event.synchronize()
++            with phase("save_event_wait"):
++                current_event.synchronize()
+         boundary_values = {}
+         assert req_meta.boundary_puts is not None
+         for group, block, boundary in req_meta.boundary_puts:
+@@ -851,7 +865,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
+         keys = [keys[index] for index in missing_indices]
+         adds = [boundary_values[key][0] for key in keys]
+         sizes = [boundary_values[key][1] for key in keys]
+-        result = self.m_store.put(keys, adds, sizes)
++        with phase("save_group_put", group="boundary"):
++            result = self.m_store.put(keys, adds, sizes)
+         if isinstance(result, list):
+             if len(result) != len(keys) or not all(result):
+                 return False
+@@ -1135,7 +1150,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
+                 )
+                 return False
+             if current_event is not None:
+-                current_event.synchronize()
++                with phase("save_event_wait"):
++                    current_event.synchronize()
+                 # This request's readiness event covers all subsequent group PUTs.
+                 current_event = None
+             put_result: bool | list[bool] | None
+@@ -1143,12 +1159,14 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
+                 memory_location = (
+                     MemoryLocation.HOST if group_id in self.host_memory_group_ids else MemoryLocation.DEVICE
+                 )
+-                put_result = self.m_store.put(keys, addrs, sizes, memory_location=memory_location)
++                with phase("save_group_put", group=group_id):
++                    put_result = self.m_store.put(keys, addrs, sizes, memory_location=memory_location)
+                 if put_result is None:
+                     logger.error("KV store returned no bulk PUT status for request %s", req_id)
+                     return False
+             else:
+-                put_result = self.m_store.put(keys, addrs, sizes)
++                with phase("save_group_put", group=group_id):
++                    put_result = self.m_store.put(keys, addrs, sizes)
+             if isinstance(put_result, list):
+                 if len(put_result) != len(keys):
+                     logger.error("KV store backend returned %s results for %s keys", len(put_result), len(keys))
+@@ -1187,6 +1205,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
+         worker: Any = None,
+         record_operation: Callable[[str, float, int], None] | None = None,
+         host_memory_group_ids: frozenset[int] = frozenset(),
++        pipeline_trace: PipelineTrace | None = None,
+     ):
+         super().__init__(
+             m_store,
+@@ -1199,6 +1218,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
+             name="KVCacheStoreRecvingThread",
+         )
+         self.host_memory_group_ids = host_memory_group_ids
++        self._kv_pipeline_trace = pipeline_trace
+         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
+         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
+         self.worker = worker
+@@ -1246,6 +1266,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
+             self.failed_requests.difference_update(failed)
+         return finished, failed
+ 
++    @trace_transfer_request
+     def _handle_request(self, req_meta: ReqMeta):
+         try:
+             load_spec = req_meta.load_spec
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py
+index 6411795b6d8e45d3a83f3136d33d12b23f712afb..86d18f92ddaa5cce0b1b40ea6c5987217575d7c2 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py
+@@ -43,6 +43,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+     normalize_block_ids_by_group,
+     uses_hybrid_kv_cache,
+ )
++from vllm_ascend.observability.kv_pipeline_diagnostics import PipelineTrace, trace_lookup
+ 
+ 
+ def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
+@@ -86,6 +87,14 @@ class BaseKVPoolScheduler(ABC):
+         self.kv_role = vllm_config.kv_transfer_config.kv_role
+         self.enable_lookup = extra_config.get("enable_lookup", self.kv_role != "kv_consumer")
+         self.load_async = vllm_config.kv_transfer_config.kv_connector_extra_config.get("load_async", False)
++        self._kv_pipeline_trace = PipelineTrace.create(
++            vllm_config,
++            role="scheduler",
++            dp=vllm_config.parallel_config.data_parallel_rank,
++            local_prefix_caching=bool(vllm_config.cache_config.enable_prefix_caching),
++            lookup_enabled=self.enable_lookup,
++            load_async=self.load_async,
++        )
+         kv_event_config = vllm_config.kv_events_config
+         self.enable_kv_events = bool(kv_event_config and kv_event_config.enable_kv_cache_events)
+         self.retention_interval = vllm_config.cache_config.prefix_cache_retention_interval
+@@ -251,6 +260,7 @@ class BaseKVPoolScheduler(ABC):
+                 num_mamba_speculative_blocks_by_group[group_id] = kv_cache_spec.num_speculative_blocks
+         return num_mamba_speculative_blocks_by_group
+ 
++    @trace_lookup
+     def get_num_new_matched_tokens(
+         self,
+         request: "Request",
+@@ -279,6 +289,9 @@ class BaseKVPoolScheduler(ABC):
+         # extends it.
+ 
+         lookup_result = self._lookup_external_hit_tokens(request, num_computed_tokens)
++        trace = getattr(self, "_kv_pipeline_trace", None)
++        if trace is not None:
++            trace.emit("lookup_hit", hit_tokens=0 if lookup_result is None else lookup_result.hit_length)
+         if lookup_result is None or not lookup_result.hit_length:
+             return 0, False
+         num_external_hit_tokens = lookup_result.hit_length
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
+index 1b03aec283a144da50ebce6471affd3b3e1cdd13..e20bf9b479e2f23a3bc1564ab2c096c9ae638444 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
+@@ -86,6 +86,7 @@ from vllm_ascend.distributed.utils import (
+     get_decode_context_model_parallel_rank,
+     get_decode_context_model_parallel_world_size,
+ )
++from vllm_ascend.observability.kv_pipeline_diagnostics import PipelineTrace, trace_save_wait, trace_store_load
+ 
+ SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
+ DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
+@@ -133,6 +134,17 @@ class BaseKVPoolWorker(ABC):
+         self._transfer_threads_started = False
+         self._kv_stats = AscendStoreKVConnectorStats()
+         self._kv_stats_lock = threading.Lock()
++        self._kv_pipeline_trace = PipelineTrace.create(
++            vllm_config,
++            role="worker",
++            dp=self.dp_rank,
++            tp=self.tp_rank,
++            pcp=self.pcp_rank,
++            dp_size=parallel_config.data_parallel_size,
++            tp_size=self.tp_size,
++            local_prefix_caching=bool(vllm_config.cache_config.enable_prefix_caching),
++            load_async=self.load_async,
++        )
+ 
+     @abstractmethod
+     def _start_kv_transfer_threads(self) -> None:
+@@ -951,6 +963,7 @@ class BaseKVPoolWorker(ABC):
+             self._invalid_block_ids.clear()
+         return invalid_blocks
+ 
++    @trace_save_wait
+     def wait_for_previous_save(self) -> None:
+         save_batch = self._previous_save_batch
+         if save_batch is None:
+@@ -1537,6 +1550,7 @@ class KVPoolWorker(BaseKVPoolWorker):
+                 worker=self if self.tp_mismatch else None,
+                 sharded_mamba_group_ids=self.sharded_mamba_group_ids,
+                 host_memory_group_ids=host_memory_group_ids,
++                pipeline_trace=getattr(self, "_kv_pipeline_trace", None),
+             )
+         if self.load_async:
+             self.kv_recv_thread = KVCacheStoreRecvingThread(
+@@ -1551,6 +1565,7 @@ class KVPoolWorker(BaseKVPoolWorker):
+                 worker=self if self.tp_mismatch else None,
+                 record_operation=self._record_kv_connector_operation,
+                 host_memory_group_ids=host_memory_group_ids,
++                pipeline_trace=getattr(self, "_kv_pipeline_trace", None),
+             )
+         try:
+             for thread in (self.kv_send_thread, self.kv_recv_thread):
+@@ -1563,6 +1578,7 @@ class KVPoolWorker(BaseKVPoolWorker):
+             raise
+         self._transfer_threads_started = True
+ 
++    @trace_store_load
+     def start_load_kv(self, metadata: AscendConnectorMetadata):
+         self.current_layer = 0
+         logger.debug("KV pool worker start_load_kv requests=%d", len(metadata.requests))
+diff --git a/vllm_ascend/models/deepseek_v41/decoder_replay_state.py b/vllm_ascend/models/deepseek_v41/decoder_replay_state.py
+index 7cc47eb0eaf9f1f6292d352c5876719906eafdae..60f3044ccc412a1d5edf9ce754a4bb7f2e78c7ea 100644
+--- a/vllm_ascend/models/deepseek_v41/decoder_replay_state.py
++++ b/vllm_ascend/models/deepseek_v41/decoder_replay_state.py
+@@ -22,6 +22,7 @@ from vllm_ascend.ascend_forward_context import get_mc2_mask, get_mrv2_in_profile
+ from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata, AscendDSAV41MetadataBuilder
+ from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+ from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
++from vllm_ascend.observability.kv_pipeline_diagnostics import trace_method_phase
+ from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
+ from vllm_ascend.ops.triton.decoder_replay import gather_replay_batch
+ from vllm_ascend.utils import should_skip_allreduce_across_dp_group
+@@ -330,6 +331,7 @@ class DecoderReplayState:
+             uses_pcp_replay=False,
+         )
+ 
++    @trace_method_phase("replay_dp_sync")
+     def _coordinate_replay_across_dp(self, plan: _DecoderReplayPlan) -> bool:
+         dp_size = self.config.parallel_config.data_parallel_size
+         if dp_size == 1:
+diff --git a/vllm_ascend/models/deepseek_v41/engram/model_state.py b/vllm_ascend/models/deepseek_v41/engram/model_state.py
+index dfc822324900d523314d3e0a6ae6b0227eb8bc05..3207ba66df73b354f561c6d38054ba955344ebd6 100644
+--- a/vllm_ascend/models/deepseek_v41/engram/model_state.py
++++ b/vllm_ascend/models/deepseek_v41/engram/model_state.py
+@@ -29,6 +29,7 @@ from vllm.v1.utils import CpuGpuBuffer
+ from vllm.v1.worker.utils import AttentionGroup
+ 
+ from vllm_ascend.models.deepseek_v41.decoder_replay_state import DecoderReplayInputs, DecoderReplayState
++from vllm_ascend.observability.kv_pipeline_diagnostics import trace_method_phase
+ from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
+ from vllm_ascend.worker.v2.input_batch import AscendInputBatch
+ from vllm_ascend.worker.v2.model_states.default import AscendModelState, ReplayAttnMetadata
+@@ -134,6 +135,7 @@ class EngramModelState(AscendModelState):
+         finally:
+             super().finish_execution(failed=failed)
+ 
++    @trace_method_phase("metadata_prepare")
+     def prepare_attn(
+         self,
+         input_batch: AscendInputBatch,
+diff --git a/vllm_ascend/observability/kv_pipeline_diagnostics.py b/vllm_ascend/observability/kv_pipeline_diagnostics.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab594528a858ba197ed4b97ec7cd6730f9b64c90
+--- /dev/null
++++ b/vllm_ascend/observability/kv_pipeline_diagnostics.py
+@@ -0,0 +1,440 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
++"""Opt-in CPU timelines for external KV lookup, save fences and DP padding.
++
++No device queries, device reads or new collectives are introduced. Trace state is
++instance-owned; the ContextVar only propagates an execution through its current
++thread. A bounded, non-blocking queue keeps JSON and file I/O off execution and
++transfer threads. This is diagnostic instrumentation, not a performance fix.
++"""
++
++from __future__ import annotations
++
++import atexit
++import hashlib
++import inspect
++import json
++import logging
++import os
++import queue
++import socket
++import threading
++import time
++import uuid
++from contextlib import contextmanager, nullcontext
++from contextvars import ContextVar
++from dataclasses import dataclass, replace
++from functools import wraps
++from pathlib import Path
++from typing import Any
++
++DEFAULT_MAX_EVENTS = 20000
++QUEUE_CAPACITY = 2048
++FLUSH_SECONDS = 0.25
++CLOSE_TIMEOUT_SECONDS = 2.0
++MAX_CPU_VALUES = 256
++MAX_REQUESTS = 64
++ARM_FILE = "ENABLE"
++
++
++@dataclass(frozen=True)
++class KVPipelineDiagnosticsConfig:
++    """Typed additional_config.kv_pipeline_diagnostics; absent means disabled."""
++
++    output_dir: str | None = None
++    max_events: int = DEFAULT_MAX_EVENTS
++
++    def __post_init__(self):
++        if self.output_dir is not None and not isinstance(self.output_dir, str):
++            raise ValueError("kv_pipeline_diagnostics.output_dir must be a string or null")
++        if isinstance(self.max_events, bool) or not isinstance(self.max_events, int) or self.max_events <= 0:
++            raise ValueError("kv_pipeline_diagnostics.max_events must be a positive integer")
++
++
++@dataclass(frozen=True)
++class _TraceContext:
++    trace: Any
++    execution: int | None = None
++    request: str | None = None
++    job: int | None = None
++    parent: int | None = None
++
++
++_CONTEXT: ContextVar[_TraceContext | None] = ContextVar("kv_pipeline_diagnostics", default=None)
++
++
++def request_key(request_id) -> str:
++    """Stable request correlation without persisting request IDs or token IDs."""
++    return hashlib.sha256(str(request_id).encode()).hexdigest()[:16]
++
++
++def job_fields(request) -> dict:
++    return {"request": request_key(request.req_id), "job": getattr(request, "store_job_id", None)}
++
++
++class PipelineTrace:
++    """One bounded sink per scheduler/worker; never fail the serving path."""
++
++    def __init__(self, config: KVPipelineDiagnosticsConfig, **identity):
++        self.config = config
++        self.directory = Path(config.output_dir)
++        self.directory.mkdir(parents=True, exist_ok=True)
++        self.identity = dict(host=socket.gethostname(), pid=os.getpid(), **identity)
++        self.path = self.directory / (
++            f"{self.identity['host']}_{self.identity['pid']}_dp{identity.get('dp', 'na')}_"
++            f"{identity.get('role', 'worker')}_{uuid.uuid4().hex[:8]}.jsonl"
++        )
++        self._queue = queue.Queue(maxsize=QUEUE_CAPACITY)
++        self._lock = threading.Lock()
++        self._closing = threading.Event()
++        self._healthy = True
++        self._counter = 0
++        self._accepted = 0
++        self._dropped = 0
++        self._writer = threading.Thread(target=self._write, name="KVTraceWriter", daemon=True)
++        self._writer.start()
++        self.emit("session", phase="session", schema=1, config=dict(max_events=config.max_events), force=True)
++        atexit.register(self.close)
++
++    @classmethod
++    def create(cls, vllm_config, **identity):
++        raw = (vllm_config.additional_config or {}).get("kv_pipeline_diagnostics")
++        if not raw:
++            return None
++        config = raw if isinstance(raw, KVPipelineDiagnosticsConfig) else KVPipelineDiagnosticsConfig(**raw)
++        if not config.output_dir:
++            return None
++        try:
++            return cls(config, **identity)
++        except OSError as exc:
++            logging.getLogger("vllm_ascend.kv_pipeline_diagnostics").warning("KV diagnostics disabled: %s", exc)
++            return None
++
++    def armed(self) -> bool:
++        try:
++            return self._healthy and not self._closing.is_set() and (self.directory / ARM_FILE).is_file()
++        except OSError:
++            return False
++
++    def next_id(self) -> int:
++        with self._lock:
++            self._counter += 1
++            return self._counter
++
++    def emit(self, event: str, *, force=False, **fields) -> None:
++        """Only CPU metadata; full queues/budgets drop records instead of waiting."""
++        try:
++            context = _CONTEXT.get()
++            if not self._healthy or (not force and context is None and not self.armed()):
++                return
++            record = dict(
++                schema=1,
++                **self.identity,
++                wall_ns=time.time_ns(),
++                mono_ns=time.monotonic_ns(),
++                tid=threading.get_native_id(),
++                thread=threading.current_thread().name,
++                event=event,
++            )
++            if context is not None and context.trace is self:
++                record.update(
++                    execution=context.execution, request=context.request, job=context.job, parent=context.parent
++                )
++            record.update(fields)
++            with self._lock:
++                if self._accepted >= self.config.max_events:
++                    self._dropped += 1
++                    return
++                self._accepted += 1
++            try:
++                self._queue.put_nowait(record)
++            except queue.Full:
++                with self._lock:
++                    self._dropped += 1
++        except Exception:
++            # Recording must not replace a model or transport exception.
++            with self._lock:
++                self._dropped += 1
++
++    @contextmanager
++    def scope(self, phase: str, *, context=None, **fields):
++        current = context or _CONTEXT.get()
++        if current is None or current.trace is not self:
++            if not self.armed():
++                yield None
++                return
++            current = _TraceContext(self)
++        span = self.next_id()
++        current = replace(current, request=fields.get("request", current.request), job=fields.get("job", current.job))
++        token = _CONTEXT.set(replace(current, parent=span))
++        self.emit("begin", phase=phase, span=span, parent_span=current.parent, **fields)
++        error = None
++        try:
++            yield span
++        except BaseException as exc:
++            error = type(exc).__name__
++            raise
++        finally:
++            self.emit("end", phase=phase, span=span, error=error)
++            _CONTEXT.reset(token)
++
++    def _write(self):
++        try:
++            with self.path.open("x", encoding="utf-8") as output:
++                last_flush = time.monotonic()
++                reported_drops = -1
++                while not self._closing.is_set() or not self._queue.empty():
++                    try:
++                        row = self._queue.get(timeout=FLUSH_SECONDS)
++                    except queue.Empty:
++                        reported_drops = self._write_health(output, reported_drops)
++                        output.flush()
++                        continue
++                    output.write(json.dumps(row, ensure_ascii=False, default=lambda value: type(value).__name__) + "\n")
++                    if time.monotonic() - last_flush >= FLUSH_SECONDS:
++                        reported_drops = self._write_health(output, reported_drops)
++                        output.flush()
++                        last_flush = time.monotonic()
++                output.write(json.dumps(dict(event="summary", **self.identity, dropped=self._dropped)) + "\n")
++        except Exception as exc:
++            self._healthy = False
++            logging.getLogger("vllm_ascend.kv_pipeline_diagnostics").warning("KV diagnostics writer stopped: %s", exc)
++
++    def _write_health(self, output, reported_drops):
++        with self._lock:
++            dropped, accepted = self._dropped, self._accepted
++        if dropped != reported_drops:
++            output.write(json.dumps(dict(event="health", **self.identity, dropped=dropped, accepted=accepted)) + "\n")
++        return dropped
++
++    def close(self):
++        self._closing.set()
++        if threading.current_thread() is not self._writer:
++            self._writer.join(timeout=CLOSE_TIMEOUT_SECONDS)
++
++
++def phase(name, **fields):
++    context = _CONTEXT.get()
++    return context.trace.scope(name, **fields) if context is not None else nullcontext()
++
++
++def find_trace(connector):
++    """Known MultiConnector nesting only; do not touch any device state."""
++    pending, seen, traces = [connector], set(), []
++    while pending:
++        item = pending.pop()
++        if id(item) in seen:
++            continue
++        seen.add(id(item))
++        worker = getattr(item, "connector_worker", None)
++        trace = getattr(worker, "_kv_pipeline_trace", None)
++        if isinstance(trace, PipelineTrace):
++            traces.append(trace)
++        for attr in ("_connectors", "connectors"):
++            children = getattr(item, attr, None)
++            if isinstance(children, dict):
++                pending.extend(children.values())
++            elif isinstance(children, (list, tuple)):
++                pending.extend(children)
++    # Avoid attributing one runner execution to several independent Store sinks.
++    return traces[0] if len(traces) == 1 else None
++
++
++def trace_runner_phase(resolver, name):
++    def decorate(function):
++        signature = inspect.signature(function)
++
++        @wraps(function)
++        def wrapped(self, *args, **kwargs):
++            if name == "sample_tokens":
++                context = getattr(self, "_kv_pipeline_trace_context", None)
++                if context is None:
++                    return function(self, *args, **kwargs)
++                try:
++                    with context.trace.scope(name, context=context):
++                        return function(self, *args, **kwargs)
++                finally:
++                    self._kv_pipeline_trace_context = None
++            raw = (self.vllm_config.additional_config or {}).get("kv_pipeline_diagnostics")
++            if not raw:
++                return function(self, *args, **kwargs)
++            try:
++                trace = find_trace(resolver())
++            except Exception:
++                trace = None
++            if trace is None or not trace.armed():
++                self._kv_pipeline_trace_context = None
++                return function(self, *args, **kwargs)
++            bound = signature.bind(self, *args, **kwargs).arguments
++            scheduled = bound["scheduler_output"].num_scheduled_tokens
++            context = _TraceContext(trace, execution=trace.next_id())
++            self._kv_pipeline_trace_context = context
++            try:
++                with trace.scope(
++                    name,
++                    context=context,
++                    dummy=bool(bound.get("dummy_run", False)),
++                    profile=bool(bound.get("is_profile", False)),
++                    scheduled_reqs=len(scheduled),
++                    scheduled_tokens=sum(scheduled.values()),
++                    token_counts=list(scheduled.values())[:MAX_REQUESTS],
++                ):
++                    return function(self, *args, **kwargs)
++            except BaseException:
++                self._kv_pipeline_trace_context = None
++                raise
++
++        return wrapped
++
++    return decorate
++
++
++def trace_save_wait(function):
++    @wraps(function)
++    def wrapped(self, *args, **kwargs):
++        trace = getattr(self, "_kv_pipeline_trace", None)
++        batch = self._previous_save_batch
++        if trace is None or batch is None:
++            return function(self, *args, **kwargs)
++        with trace.scope(
++            "save_fence_wait", batch=getattr(batch, "pipeline_diag_id", None), already_done=batch.done.is_set()
++        ):
++            return function(self, *args, **kwargs)
++
++    return wrapped
++
++
++def trace_transfer_request(function):
++    @wraps(function)
++    def wrapped(self, request, *args, **kwargs):
++        trace = getattr(self, "_kv_pipeline_trace", None)
++        if trace is None or (_CONTEXT.get() is None and not trace.armed()):
++            return function(self, request, *args, **kwargs)
++        if hasattr(request, "done") and not hasattr(request, "req_id"):
++            with trace.scope("save_batch_signal", batch=getattr(request, "pipeline_diag_id", None)):
++                return function(self, request, *args, **kwargs)
++        fields = job_fields(request)
++        context = _TraceContext(trace, request=fields["request"], job=fields["job"])
++        name = "save_request" if "Sending" in type(self).__name__ else "load_request"
++        with trace.scope(name, context=context):
++            return function(self, request, *args, **kwargs)
++
++    return wrapped
++
++
++def trace_store_load(function):
++    @wraps(function)
++    def wrapped(self, metadata, *args, **kwargs):
++        trace = getattr(self, "_kv_pipeline_trace", None)
++        if trace is None or (_CONTEXT.get() is None and not trace.armed()):
++            return function(self, metadata, *args, **kwargs)
++        plans = []
++        for request in metadata.requests[:MAX_REQUESTS]:
++            spec = request.load_spec
++            plans.append(
++                dict(
++                    request=request_key(request.req_id),
++                    can_load=bool(spec and spec.can_load),
++                    external_cached=getattr(spec, "kvpool_cached_tokens", 0),
++                    local_cached=getattr(spec, "vllm_cached_tokens", 0),
++                )
++            )
++        with trace.scope("store_load", requests=len(metadata.requests), plans=plans, load_async=self.load_async):
++            return function(self, metadata, *args, **kwargs)
++
++    return wrapped
++
++
++def trace_lookup(function):
++    @wraps(function)
++    def wrapped(self, request, num_computed_tokens):
++        trace = getattr(self, "_kv_pipeline_trace", None)
++        if trace is None or (_CONTEXT.get() is None and not trace.armed()):
++            return function(self, request, num_computed_tokens)
++        with trace.scope(
++            "external_lookup",
++            request=request_key(request.request_id),
++            prompt_tokens=len(request.prompt_token_ids),
++            local_computed=num_computed_tokens,
++            lookup_enabled=self.enable_lookup,
++        ):
++            result = function(self, request, num_computed_tokens)
++            trace.emit("lookup_result", external_to_allocate=result[0], load_async=result[1])
++            return result
++
++    return wrapped
++
++
++def trace_backend_io(name):
++    def decorate(function):
++        @wraps(function)
++        def wrapped(self, keys, addrs, sizes, *args, **kwargs):
++            if _CONTEXT.get() is None:
++                return function(self, keys, addrs, sizes, *args, **kwargs)
++            # sizes is already a host list. Never inspect a Tensor's values.
++            try:
++                total = sum(sum(int(value) for value in row) for row in sizes)
++            except Exception:
++                total = None
++            with phase("backend_" + name, keys=len(keys), bytes=total):
++                result = function(self, keys, addrs, sizes, *args, **kwargs)
++                codes = result if isinstance(result, (list, tuple)) else None
++                successes = None
++                if codes is not None:
++                    successes = sum(bool(code) if name == "put" else code == 0 for code in codes)
++                _CONTEXT.get().trace.emit(
++                    "backend_io_result",
++                    operation=name,
++                    returned_none=result is None,
++                    result_count=len(codes) if codes is not None else None,
++                    success_keys=successes,
++                )
++                return result
++
++        return wrapped
++
++    return decorate
++
++
++def cpu_snapshot(tensor):
++    """Bounded CPU-only status payload; never materialize a device Tensor."""
++    result = dict(shape=list(tensor.shape), device=str(tensor.device))
++    if getattr(tensor.device, "type", None) == "cpu" and tensor.numel() <= MAX_CPU_VALUES:
++        result["values"] = tensor.tolist()
++    return result
++
++
++def trace_cpu_all_reduce(function):
++    if getattr(function, "_kv_pipeline_wrapped", False) is True:
++        return function
++
++    @wraps(function)
++    def wrapped(self, tensor, *args, **kwargs):
++        context = _CONTEXT.get()
++        if context is None:
++            return function(self, tensor, *args, **kwargs)
++        with phase(
++            "cpu_all_reduce",
++            group=getattr(self, "unique_name", None),
++            members=getattr(self, "ranks", None),
++            rank=getattr(self, "rank_in_group", None),
++            input=cpu_snapshot(tensor),
++        ):
++            result = function(self, tensor, *args, **kwargs)
++            context.trace.emit("cpu_reduce_result", output=cpu_snapshot(tensor))
++            return result
++
++    wrapped._kv_pipeline_wrapped = True
++    return wrapped
++
++
++def trace_method_phase(name):
++    def decorate(function):
++        @wraps(function)
++        def wrapped(*args, **kwargs):
++            with phase(name):
++                return function(*args, **kwargs)
++
++        return wrapped
++
++    return decorate
+diff --git a/vllm_ascend/patch/__init__.py b/vllm_ascend/patch/__init__.py
+index 16e88aa8fa3224dd8ade86943620e6edf7ddec3a..de4c939dd715ea91a670123a7403c760c07f1edb 100644
+--- a/vllm_ascend/patch/__init__.py
++++ b/vllm_ascend/patch/__init__.py
+@@ -1552,3 +1552,12 @@
+ #       Remove the verifier override once native Kimi defaults dispatch through
+ #       the platform's attention/cache configuration interface.
+ #
++
++# * worker/patch_model_runner.py (temporary KV pipeline diagnostics):
++#   Target: GroupCoordinator.cpu_all_reduce_ and the existing DP dispatch shim.
++#   Why: Separate DP padding wait from upstream Store save/queue/PUT skew.
++#   How: Context-scoped CPU metadata/timings only, activated by the additional
++#        config and ENABLE file. No device reads or added collectives.
++#   Related PR: Local diagnostic patch; no upstream PR or performance claim.
++#   Future plan: Remove after save-tail attribution, or replace with a supported
++#                upstream observability hook. NPU validation remains required.
+diff --git a/vllm_ascend/patch/worker/patch_model_runner.py b/vllm_ascend/patch/worker/patch_model_runner.py
+index 03beaa3fce91cc64b196dcce94217bab1dd135f3..f550a2a164b81d8e3ab5120c8873c934b5183ec6 100644
+--- a/vllm_ascend/patch/worker/patch_model_runner.py
++++ b/vllm_ascend/patch/worker/patch_model_runner.py
+@@ -4,11 +4,13 @@
+ from contextlib import AbstractContextManager
+ 
+ from vllm.config.compilation import CUDAGraphMode
++from vllm.distributed.parallel_state import GroupCoordinator
+ from vllm.v1.kv_cache_interface import KVCacheConfig
+ from vllm.v1.worker.gpu import model_runner as upstream
+ from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
+ 
+ from vllm_ascend.ascend_config import get_ascend_config
++from vllm_ascend.observability.kv_pipeline_diagnostics import phase, trace_cpu_all_reduce
+ from vllm_ascend.utils import pad_num_tokens
+ from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
+ 
+@@ -32,7 +34,8 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
+             vllm_config,
+             get_ascend_config().enable_shared_expert_dp,
+         )
+-    return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
++    with phase("dp_dispatch", num_reqs=num_reqs, num_tokens=num_tokens, uniform_token_count=uniform_token_count):
++        return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
+ 
+ 
+ # Adapted from vLLM ced6857afa GPUModelRunner.initialize_kv_cache.
+@@ -248,4 +251,9 @@ upstream.copy_kv_cache_blocks_inplace = copy_kv_cache_blocks_inplace
+ 
+ upstream.dispatch_cg_and_sync_dp = dispatch_cg_and_sync_dp
+ 
++# Diagnostic-only CPU wrapper; no new collective and no device Tensor reads.
++# Remove after the Store/save skew investigation; inactive outside an armed trace.
++if hasattr(GroupCoordinator, "cpu_all_reduce_"):
++    GroupCoordinator.cpu_all_reduce_ = trace_cpu_all_reduce(GroupCoordinator.cpu_all_reduce_)
++
+ upstream.GPUModelRunner.initialize_kv_cache = initialize_kv_cache
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+index a5695db3236de123b78f991eb42437c49d0c8171..af77cb6ee3e38bc3545de10532230f1385715517 100644
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -111,6 +111,7 @@ from vllm_ascend.kv_trace.kv_trace_runner import install_trace
+ from vllm_ascend.model_executor.offloader import create_offloader
+ from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
+ from vllm_ascend.models.host_offload import track_host_offload_owners
++from vllm_ascend.observability.kv_pipeline_diagnostics import trace_runner_phase
+ from vllm_ascend.observability.runtime_guard.hooks import (
+     runtime_guard_sample_tokens,
+     runtime_guard_step,
+@@ -408,6 +409,7 @@ class NPUModelRunner(GPUModelRunner):
+         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
+ 
+     @runtime_guard_sample_tokens
++    @trace_runner_phase(get_kv_transfer_group, "sample_tokens")
+     def sample_tokens(self, grammar_output):
+         if (
+             lmhead_tp_enable()
+@@ -784,6 +786,7 @@ class NPUModelRunner(GPUModelRunner):
+     # wave sync keeps running inside the inference-mode context.
+     @torch.inference_mode()
+     @runtime_guard_step
++    @trace_runner_phase(get_kv_transfer_group, "execute_model")
+     def execute_model(
+         self,
+         scheduler_output: SchedulerOutput,
