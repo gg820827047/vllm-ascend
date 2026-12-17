@@ -1,5 +1,7 @@
 # vLLM Ascend：30 → 31 → 32 演进报告
 
+- [最新4P2D／并发256性能分析](dsv41_4p2d_20261216/README.md)：2026-12-16采集；P／D可加和模块表、DP／EP不均衡证据、MAC与expert_tokens说明；[P／D Excel](dsv41_4p2d_20261216/pd_modules.xlsx)。已同步至[性能专项主页](llm_service_optimization/index.html)。
+
 - [三版本 HTML 总览](index.html)：逐阶段统计、性能机制演进矩阵、关键代码符号追踪。
 - [DeepSeek 优化专题](deepseek_summary/report.html)：37 项直接优化、20 项性能使能、适用条件及代码量；[PR 明细 CSV](deepseek_summary/prs.csv)。
 - [DeepSeek-V4.1 Profiling 实战](dsv41_profiling_30_32/report.html)：0.30/0.32 执行机制验证、交互时间线、60 项 PR 证据状态和系统教学；[复现说明](dsv41_profiling_30_32/README.md)。

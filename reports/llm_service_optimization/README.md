@@ -2,6 +2,8 @@
 
 打开 [index.html](index.html)：从请求入口到 P/D 推理与流式输出定位任务，按阶段、主题、状态、责任角色和关键词筛选，导出当前筛选的 CSV。单个 HTML 可离线分享。
 
+2026-12-17更新[最新4P2D性能报告](../dsv41_4p2d_20261216/README.md)：P侧DP16×PCP4／EP64，完整Device窗口1521.232ms，融合MoE覆盖1005.705ms；D侧仅4个真实B1图对，不能代表满载TPOT。首页已突出真实专家负载、DP历史工作量、D空轮及metadata复用。附[P／D两页Excel](../dsv41_4p2d_20261216/pd_modules.xlsx)、[MAC与expert_tokens观测](../dsv41_4p2d_20261216/details.md)；旧A5对照保留为历史基线，不登记跨配置优化收益。
+
 2026-12-14新增[0.32→0.34→A5模块耗时表与复测工具](index.html#module-comparison)：Excel含P／D两页，另有Windows CSV、测试条件与可输入新profiling的Python工具包。P基线为12月7／8日，D沿用实际B12；D侧0.34未采集留空。模块／分段加总与原始worker复算均已核验，配置和工作量差异保留为比较边界。
 
 - [plan.md](plan.md)：完整 Markdown 版，含全局流程、已有工作、任务表和验收口径。

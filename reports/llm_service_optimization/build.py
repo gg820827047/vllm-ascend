@@ -432,9 +432,10 @@ def render_markdown(data):
         "",
         f"更新：{data['date']}",
         "",
-        "- [最新P：0.34 MegaMoE与metadata复核](../dsv41_a3_prefill_034/report.html)",
-        "- [最新D：实际B12分模块对照](../dsv41_a3_a5_pd_latest/report.html#decode)",
-        "- [P／A5完整模块基线：此前TP1](../dsv41_a3_a5_prefill_1207/report.html#modules)",
+        "- [最新4P2D报告：P／D分段与负载不均](../dsv41_4p2d_20261216/README.md)",
+        "- [本轮Excel：P／D两页](../dsv41_4p2d_20261216/pd_modules.xlsx)",
+        "- [MAC指标与expert_tokens观测](../dsv41_4p2d_20261216/details.md)",
+        "- [历史D／A5基线：实际B12](../dsv41_a3_a5_pd_latest/report.html#decode)",
         "",
         "## 当前投入",
         "",
@@ -443,8 +444,9 @@ def render_markdown(data):
         lines.append(f"- **{row['title']}**（{row['scope']}）：{row['action']} 台账：{' / '.join(row['tasks'])}。")
     lines += [
         "",
-        "新P已见共享专家及A3 Engram Gate融合，metadata重复展开减少；完整prepare_attn范围待补。",
-        "新P与此前TP1拓扑、query及profiler配置不同，不能用差额登记收益。新P的融合状态不外推到旧P／D。",
+        "本轮P：DP16×TP1×PCP4／EP64，完整Device窗口1521.232ms，融合MoE覆盖1005.705ms；已融合共享专家。",
+        "本轮D：仅4个真实B1图对，均值60.747ms；48轮中44轮无真实query，不能代表满载TPOT。",
+        "当前先处理专家负载与不同DP历史工作量，再评估空轮和metadata；不能把旧A5差额或MAC比例登记为优化收益。",
         "",
         "[完整可筛选台账](index.html#task-list) · [全部任务CSV](tasks.csv) · "
         "[融合差异](../dsv41_a3_a5_fusions/index.html) · [历史归档](archive_20261207.html)",

@@ -1,21 +1,22 @@
 # P／D性能分析与当前优化计划
 
-更新：2026-12-14
+更新：2026-12-17
 
-- [最新P：0.34 MegaMoE与metadata复核](../dsv41_a3_prefill_034/report.html)
-- [最新D：实际B12分模块对照](../dsv41_a3_a5_pd_latest/report.html#decode)
-- [P／A5完整模块基线：此前TP1](../dsv41_a3_a5_prefill_1207/report.html#modules)
+- [最新4P2D报告：P／D分段与负载不均](../dsv41_4p2d_20261216/README.md)
+- [本轮Excel：P／D两页](../dsv41_4p2d_20261216/pd_modules.xlsx)
+- [MAC指标与expert_tokens观测](../dsv41_4p2d_20261216/details.md)
+- [历史D／A5基线：实际B12](../dsv41_a3_a5_pd_latest/report.html#decode)
 
 ## 当前投入
 
-- **KV Store保存栅栏**（P · 框架）：0.34诊断补丁已备好：同配置拆保存排队、event等待、各组PUT及done／唤醒，再对齐DP同步到达；先定位再改重叠，不直接删wait。 台账：A06。
-- **首层前metadata与提交**（P · 框架）：1210 metadata Host已稍短，padding同步却更长。先追保存最晚者；619个准备任务继续做批内派生数组／producer依赖复用。 台账：A05。
-- **Indexer历史工作量与DP分发**（P · 框架）：强制专家均衡6400次已确认；前段Mega起跑仍差17～25ms。先补实际Q/K与历史，再改新请求分发／chunk预算。 台账：B04 / B05 / D10。
-- **Engram查表多流验收**（P · 现成能力）：1210查表均值9.79ms仍无同step重叠，Gate已存在。验收multistream_engram_overlap和V2接线、首消费者event及退休join。 台账：B12。
-- **图外提交、元数据与采样**（D · 框架）：沿用实际B12样本，拆提交／依赖与采集波动；检查已有采样融合命中，以完整step验收。 台账：A05 / B03。
-- **先核对A3接口，再开发新核**（P／D · 兼容融合）：Mega共享与Engram Gate已转验收。当前Q/W、Compressor的A5接口不是A3可直接打开的开关；缺INT8/BF16后端时后置新核。 台账：B11 / B13 / B14。
+- **真实专家负载与EPLB**（P · 专家部署／框架）：MoE覆盖约1006ms，L8 MAC热点约7.31倍。先采expert_tokens，确认真实EPLB状态，再评估专家重排及单专家热点副本；force保持关闭。 台账：B05。
+- **按历史KV工作量均衡DP**（P · 调度／分流）：L2/8/14/20的Indexer差异驱动约42～99ms到达差，PCP组内仅约1ms。先补CPU历史长度/块布局，再改成本感知分流与组batch。 台账：B04 / D10 / C03。
+- **全域无ready工作时减少空轮**（D · 框架候选）：48轮中44轮无真实query；先补KV-ready/inflight证据，评估全DP一致跳过空模型执行并保留KV轮询。不能逐rank删除dummy。 台账：A10 / F02。
+- **PCP4下的metadata复用**（P · 框架）：首层前163ms、Host prepare_attn约123ms。复用同build相同坐标/floor的派生数据，保持PCP4通信顺序，后于主要负载问题。 台账：A05。
+- **排队、KV-ready与实际输出闭环**（P／D · 端到端观测）：8个完成P响应请求平均排队77.7秒；D仅4个真实B1，当前不能判断满载TPOT。补两端span和接受/输出计数，以无profiler吞吐与延迟验收。 台账：F01 / F02 / G01。
 
-新P已见共享专家及A3 Engram Gate融合，metadata重复展开减少；完整prepare_attn范围待补。
-新P与此前TP1拓扑、query及profiler配置不同，不能用差额登记收益。新P的融合状态不外推到旧P／D。
+本轮P：DP16×TP1×PCP4／EP64，完整Device窗口1521.232ms，融合MoE覆盖1005.705ms；已融合共享专家。
+本轮D：仅4个真实B1图对，均值60.747ms；48轮中44轮无真实query，不能代表满载TPOT。
+当前先处理专家负载与不同DP历史工作量，再评估空轮和metadata；不能把旧A5差额或MAC比例登记为优化收益。
 
 [完整可筛选台账](index.html#task-list) · [全部任务CSV](tasks.csv) · [融合差异](../dsv41_a3_a5_fusions/index.html) · [历史归档](archive_20261207.html)
