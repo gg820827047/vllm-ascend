@@ -434,6 +434,7 @@ def render_markdown(data):
         "",
         "- [最新4P2D报告：P／D分段与负载不均](../dsv41_4p2d_20261216/README.md)",
         "- [本轮Excel：P／D两页](../dsv41_4p2d_20261216/pd_modules.xlsx)",
+        "- [0.32 → 0.34 → A5模块对比与复测工具](index.html#module-comparison)",
         "- [MAC指标与expert_tokens观测](../dsv41_4p2d_20261216/details.md)",
         "- [历史D／A5基线：实际B12](../dsv41_a3_a5_pd_latest/report.html#decode)",
         "",
