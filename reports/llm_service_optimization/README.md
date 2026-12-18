@@ -2,7 +2,14 @@
 
 打开 [index.html](index.html)：从请求入口到 P/D 推理与流式输出定位任务，按阶段、主题、状态、责任角色和关键词筛选，导出当前筛选的 CSV。单个 HTML 可离线分享。
 
-2026-12-17更新[最新4P2D性能报告](../dsv41_4p2d_20261216/README.md)：P侧DP16×PCP4／EP64，完整Device窗口1521.232ms，融合MoE覆盖1005.705ms；D侧仅4个真实B1图对，不能代表满载TPOT。首页已突出真实专家负载、DP历史工作量、D空轮及metadata复用。附[P／D两页Excel](../dsv41_4p2d_20261216/pd_modules.xlsx)、[MAC与expert_tokens观测](../dsv41_4p2d_20261216/details.md)；旧A5对照保留为历史基线，不登记跨配置优化收益。
+两个简洁页面：
+
+- [模型执行对标：0.34 vs A5，0.32作基线](model_comparison.html)：模块差距、适用边界与框架／融合优化方向。
+- [AgentX业务场景对比](business_comparison.html)：两轮业务压测的TTFT／TPOT、负载、空挡与KV流水问题。
+
+两套Excel分别保留，不将业务B1样本混入历史B12模型对标。
+
+2026-12-18发布[12月16→17日强制均衡前后对比](../dsv41_4p2d_20261217/README.md)：P同形状Device窗口1521.86→895.27ms，融合MoE1005.51→376.69ms；专家热点压平后，DP索引差异仍在。D主模型图34.07→32.28ms，固定接受长度同时改为3.51，不能将TPOT降至2/3全部归因于均衡。新增同步Trace停顿、全流空挡与保存等待证据；本包Trace错轮，TTFT尚未闭环。附[P／D模块变化Excel](../dsv41_4p2d_20261217/pd_modules.xlsx)、[详细口径](../dsv41_4p2d_20261217/details.html)和[完整下载包](../dsv41_4p2d_20261217/report_bundle.zip)。[12月16日基线](../dsv41_4p2d_20261216/README.md)及旧A5对照保留。
 
 2026-12-14新增[0.32→0.34→A5模块耗时表与复测工具](index.html#module-comparison)：Excel含P／D两页，另有Windows CSV、测试条件与可输入新profiling的Python工具包。P基线为12月7／8日，D沿用实际B12；D侧0.34未采集留空。模块／分段加总与原始worker复算均已核验，配置和工作量差异保留为比较边界。
 
